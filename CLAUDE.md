@@ -45,14 +45,19 @@ npm run build                                            # types, then crates/we
 npm run lint
 npm test -- src/lib/tree.test.ts                         # one file
 npm run test:browser -- e2e/delivery.spec.ts             # needs npm run build and cargo build
+
+npm test -- --coverage
+cargo llvm-cov --workspace                               # 0.8.6 or newer, older ones miss tests
 ```
 
 For development run `cargo run -- serve` (setup: `README.md`, options: `docs/configuration.md`) and
 `npm run dev`, which passes `/api` on to it. A debug build reads `crates/webui/dist` from disk, a
 release build embeds it.
 
-`compose.yaml` runs everything locally from the `Dockerfile`, with a sample page (`crates/server/src/sample.rs`). GitHub Actions run the same tests for
-`main`, pull requests and tags; a tag such as `v0.1.0` that matches `Cargo.toml` is also released.
+`compose.yaml` runs everything locally from the `Dockerfile`, with a sample page
+(`crates/server/src/sample.rs`). `.github/workflows/ci.yml` runs the same tests for `main`, pull requests
+and tags. It compiles the server once: the browser tests, the image and a release all use that file, so
+never compile it again in another job. A tag such as `v0.1.0` that matches `Cargo.toml` is also released.
 
 ## Architecture
 

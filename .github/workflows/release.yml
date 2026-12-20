@@ -21,69 +21,54 @@ jobs:
       - name: Check that Cargo.toml has the version of the tag
         run: grep --line-regexp --fixed-strings "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
 
-  test:
+  ci:
     needs: version
-    uses: ./.github/workflows/test.yml
+    uses: ./.github/workflows/ci.yml
+    with:
+      architectures: '["amd64", "arm64"]'
 
-  build:
-    needs: test
-    strategy:
-      matrix:
-        include:
-          - { arch: amd64, runner: ubuntu-24.04 }
-          - { arch: arm64, runner: ubuntu-24.04-arm }
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 45
-    permissions:
-      contents: read
-      packages: write
-    env:
-      ARCH: ${{ matrix.arch }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Pack the binary
-        run: |
-          docker buildx build --target binary --output dist .
-          cp LICENSE README.md dist/
-          tar --create --gzip --file "reoxide-server-$GITHUB_REF_NAME-linux-$ARCH.tar.gz" --directory dist .
-      - name: Push the image
-        env:
-          TOKEN: ${{ github.token }}
-        run: |
-          docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin <<< "$TOKEN"
-          docker buildx build --push --tag "$IMAGE:${GITHUB_REF_NAME#v}-$ARCH" .
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: linux-${{ matrix.arch }}
-          path: "*.tar.gz"
-
+  # Nothing is compiled here: these are the files that were tested.
   publish:
-    needs: build
+    needs: ci
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 15
     permissions:
       contents: write
       packages: write
     env:
-      GH_REPO: ${{ github.repository }}
       GH_TOKEN: ${{ github.token }}
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          merge-multiple: true
-      - name: Join the images of both architectures
+          pattern: linux-*
+          path: dist
+      - name: Pack the binaries
+        run: |
+          for arch in amd64 arm64; do
+            # Artifacts do not keep permissions.
+            chmod +x "dist/linux-$arch/reoxide-server"
+            cp LICENSE README.md "dist/linux-$arch/"
+            tar --create --gzip --file "reoxide-server-$GITHUB_REF_NAME-linux-$arch.tar.gz" \
+              --directory "dist/linux-$arch" .
+          done
+          sha256sum ./*.tar.gz > SHA256SUMS
+      - name: Push the image
         run: |
           version=${GITHUB_REF_NAME#v}
+          docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin <<< "$GH_TOKEN"
+          for arch in amd64 arm64; do
+            docker buildx build --platform "linux/$arch" --build-context "binary=dist/linux-$arch" \
+              --push --tag "$IMAGE:$version-$arch" .
+          done
           tags=(--tag "$IMAGE:$version")
           # Versions such as 1.0.0-rc.1 are for testing.
           [[ $version == *-* ]] || tags+=(--tag "$IMAGE:latest")
-          docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin <<< "$GH_TOKEN"
           docker buildx imagetools create "${tags[@]}" "$IMAGE:$version-amd64" "$IMAGE:$version-arm64"
       - name: Publish the release
         run: |
-          sha256sum ./*.tar.gz > SHA256SUMS
           options=(--verify-tag --generate-notes)
           [[ $GITHUB_REF_NAME != *-* ]] || options+=(--prerelease)
           gh release create "$GITHUB_REF_NAME" ./*.tar.gz SHA256SUMS "${options[@]}"

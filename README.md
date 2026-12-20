@@ -1,6 +1,7 @@
 # reoxide Ad Server
 
-[![Test](https://github.com/lifeofguenter/reoxide-adserver/actions/workflows/test.yml/badge.svg?branch=main)](https://github.com/lifeofguenter/reoxide-adserver/actions/workflows/test.yml)
+[![CI](https://github.com/lifeofguenter/reoxide-adserver/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/lifeofguenter/reoxide-adserver/actions/workflows/ci.yml)
+[![Coverage](https://coveralls.io/repos/github/lifeofguenter/reoxide-adserver/badge.svg?branch=main)](https://coveralls.io/github/lifeofguenter/reoxide-adserver?branch=main)
 [![Release](https://img.shields.io/github/v/release/lifeofguenter/reoxide-adserver)](https://github.com/lifeofguenter/reoxide-adserver/releases)
 [![License](https://img.shields.io/github/license/lifeofguenter/reoxide-adserver)](LICENSE)
 
@@ -42,6 +43,7 @@ npx playwright install && npm run test:browser
 ## More
 
 - [Configuration](docs/configuration.md) for production. Images are at `ghcr.io/lifeofguenter/reoxide-adserver`.
+  The binaries of a release need Ubuntu 24.04, Debian 13 or newer.
 - [Differences from Revive](docs/differences-from-revive.md)
 
 To release, set the version in `Cargo.toml` and push a tag such as `v0.1.0`.

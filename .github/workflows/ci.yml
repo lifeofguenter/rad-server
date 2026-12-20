@@ -1,0 +1,133 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    # The release workflow tests versions itself.
+    tags: ["**", "!v*"]
+  pull_request:
+  workflow_call:
+    inputs:
+      architectures:
+        description: What to build and test for, as a JSON list
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+# The server is compiled once. The browser tests, the image and a release all use that file.
+jobs:
+  test:
+    name: ${{ matrix.arch == 'amd64' && 'test' || format('test ({0})', matrix.arch) }}
+    strategy:
+      matrix:
+        arch: ${{ fromJSON(inputs.architectures || '["amd64"]') }}
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    timeout-minutes: 60
+    env:
+      # Saves several gigabytes. Failed tests still name their line.
+      CARGO_PROFILE_DEV_DEBUG: 0
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: npm
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
+        with:
+          tool: cargo-llvm-cov@0.9.4
+      - run: rustup component add llvm-tools
+
+      - run: npm ci
+      - run: npm run lint
+      - run: npm test -- --coverage
+      - run: npm run build
+
+      - run: cargo fmt --check
+      - run: cargo clippy --workspace --all-targets --locked -- --deny warnings
+      # Tests are programs of their own, which also count the lines they run. None of this is released.
+      - run: cargo llvm-cov --workspace --locked --lcov --output-path coverage/backend.lcov
+      - name: Check that the generated types are committed
+        run: |
+          git status --porcelain src/api/types
+          test -z "$(git status --porcelain src/api/types)"
+
+      - name: Summarize the coverage
+        if: matrix.arch == 'amd64'
+        run: |
+          cargo llvm-cov report --json --summary-only --output-path coverage/backend.json
+          sed --in-place "s#^SF:$PWD/#SF:#" coverage/backend.lcov
+          jq --raw-output --null-input --arg root "$PWD/" \
+            --slurpfile backend coverage/backend.json \
+            --slurpfile frontend coverage/frontend/coverage-summary.json '
+            def percent: if .lines == 0 then "-" else "\(1000 * .covered / .lines | round / 10) %" end;
+            def row: "| \(.name) | \(.lines) | \(percent) |";
+            def head($name): "| \($name) | Lines | Covered |", "| --- | ---: | ---: |";
+            def details($name): "", "<details><summary>\($name)</summary>", "", head("File"),
+              (sort_by(.covered - .lines)[] | row), "", "</details>";
+            ($backend[0].data[0] | {
+              total: {name: "Backend (cargo test)", lines: .totals.lines.count, covered: .totals.lines.covered},
+              files: [.files[] | {name: .filename, lines: .summary.lines.count, covered: .summary.lines.covered}]
+            }) as $rust |
+            ($frontend[0] | {
+              total: {name: "Frontend (Vitest)", lines: .total.lines.total, covered: .total.lines.covered},
+              files: [del(.total) | to_entries[] | {name: .key, lines: .value.lines.total, covered: .value.lines.covered}]
+            }) as $web |
+            "## Coverage", "", head(""), ($rust.total, $web.total | row),
+            ($rust.files | map(.name |= ltrimstr($root)) | details("Backend files")),
+            ($web.files | map(.name |= ltrimstr($root)) | details("Frontend files"))
+          ' >> "$GITHUB_STEP_SUMMARY"
+      - uses: coverallsapp/github-action@8d6379e14d29928660c4ba802d8e85393440b329 # v2.3.8
+        if: matrix.arch == 'amd64'
+        with:
+          files: coverage/backend.lcov coverage/frontend/lcov.info
+          format: lcov
+          # Coveralls being away is no reason not to merge.
+          fail-on-error: false
+
+      - name: Compile the server
+        run: |
+          cargo build --release --locked --package reoxide-server
+          mkdir dist
+          cp target/release/reoxide-server dist/
+      - name: Put it into the image
+        run: docker buildx build --load --build-context binary=dist --tag reoxide-server .
+      - name: Check that the image runs
+        run: |
+          docker compose up --no-build --detach
+          for address in http://localhost:8090/health http://localhost:8094/; do
+            curl --silent --fail --retry 30 --retry-all-errors --retry-delay 1 --output /dev/null "$address"
+          done
+          curl --silent --fail http://localhost:8090/health | tee /dev/stderr | jq --exit-status '.redis and .database'
+          curl --silent --fail http://localhost:8090/ | grep --quiet 'id="root"'
+          docker compose down --volumes
+      - run: docker compose logs
+        if: failure()
+
+      - run: npx playwright install --with-deps
+      - run: npm run test:browser
+        env:
+          REOXIDE_SERVER: dist/reoxide-server
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: failure()
+        with:
+          name: playwright-report-${{ matrix.arch }}
+          path: |
+            playwright-report
+            test-results
+            !test-results/accounts
+          if-no-files-found: ignore
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: startsWith(github.ref, 'refs/tags/v')
+        with:
+          name: linux-${{ matrix.arch }}
+          path: dist/reoxide-server

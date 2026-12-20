@@ -36,5 +36,12 @@ export default defineConfig({
     include: ["src/**/*.test.{ts,tsx}"],
     setupFiles: ["src/test/setup.ts"],
     restoreMocks: true,
+    // Only measured with --coverage.
+    coverage: {
+      include: ["src/**/*.{ts,tsx}"],
+      exclude: ["src/api/types/**", "src/test/**"],
+      reporter: ["text-summary", "json-summary", "lcovonly"],
+      reportsDirectory: "coverage/frontend",
+    },
   },
 });
