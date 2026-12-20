@@ -1,0 +1,161 @@
+//! What all requests share.
+
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::time::Duration;
+
+use arc_swap::ArcSwap;
+use redis::AsyncCommands;
+use redis::aio::ConnectionManager;
+use reoxide_core::signing::Signer;
+use sea_orm::{ConnectOptions, Database, DatabaseConnection};
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
+
+use crate::admin::factors::Passkeys;
+use crate::catalog::{self, Snapshot};
+use crate::counter::{self, Counter};
+use crate::delivery::geo::GeoDatabases;
+use crate::delivery::hosts::HostNames;
+use crate::mail::Mailer;
+use crate::maxmind;
+use crate::options::Options;
+use crate::storage::Storage;
+use crate::vault::Vault;
+
+/// Raised whenever something changes that delivery needs to know.
+pub const PRIORITIES_REQUESTED: &str = "priorities:requested";
+const VERSION: &str = "{reoxide}:version";
+const CHECK_INTERVAL: Duration = Duration::from_secs(1);
+/// Reload now and then even without a known change.
+const CHECKS_PER_RELOAD: u32 = 300;
+
+pub struct App {
+    pub options: Options,
+    pub db: DatabaseConnection,
+    pub redis: ConnectionManager,
+    pub snapshot: ArcSwap<Snapshot>,
+    pub geo: ArcSwap<GeoDatabases>,
+    pub counter: Counter,
+    pub signer: Signer,
+    pub host_names: HostNames,
+    pub storage: Storage,
+    pub mailer: Mailer,
+    pub vault: Vault,
+    /// Only if browsers can use them at the address of the admin.
+    pub passkeys: Option<Passkeys>,
+    /// Whether an administrator was seen. There is always one from then on.
+    pub has_administrator: AtomicBool,
+    /// Version of the data that the first snapshot has at least.
+    first_version: Option<i64>,
+}
+
+impl App {
+    /// Connects to the databases and loads everything. The returned task stores counted events and
+    /// has to be awaited after closing the counter.
+    pub async fn start(options: Options) -> anyhow::Result<(Arc<Self>, JoinHandle<()>)> {
+        options.check()?;
+        let mut database = ConnectOptions::new(&options.database_url);
+        database.sqlx_logging(false).max_connections(20);
+        let db = Database::connect(database).await?;
+        let redis = redis::Client::open(options.redis_url.as_str())?;
+        let config = redis::aio::ConnectionManagerConfig::new()
+            .set_connection_timeout(Some(Duration::from_secs(2)))
+            .set_response_timeout(Some(Duration::from_secs(2)));
+        let redis = redis.get_connection_manager_with_config(config).await?;
+        let (counter, task) = Counter::start(redis.clone(), db.clone());
+        // Before the data, or a change in between would go unnoticed.
+        let first_version = redis.clone().get(VERSION).await?;
+        let app = Self {
+            first_version,
+            snapshot: ArcSwap::from_pointee(catalog::load(&db).await?),
+            geo: ArcSwap::from_pointee(GeoDatabases::open(&options.geoip_databases, None)),
+            signer: Signer::new(options.secret.as_bytes()),
+            host_names: HostNames::default(),
+            storage: Storage::new(&options.storage)?,
+            vault: Vault::new(options.secret.as_bytes()),
+            passkeys: Passkeys::at(options.admin_address()),
+            has_administrator: AtomicBool::new(false),
+            mailer: Mailer::new(options.smtp_url.as_deref(), options.admin_address())?,
+            options,
+            db,
+            redis,
+            counter,
+        };
+        app.refresh_geo().await;
+        Ok((Arc::new(app), task))
+    }
+
+    pub async fn reload(&self) -> anyhow::Result<()> {
+        self.snapshot.store(Arc::new(catalog::load(&self.db).await?));
+        self.refresh_geo().await;
+        Ok(())
+    }
+
+    /// Opens the GeoIP databases again if there are others than before. What is open stays in use
+    /// if that fails, and the next reload tries again.
+    async fn refresh_geo(&self) {
+        let wanted = self.snapshot.load().geo_file.clone();
+        let current = self.geo.load();
+        if current.downloaded() == wanted && !current.is_outdated() {
+            return;
+        }
+        let downloaded = if wanted.is_empty() {
+            None
+        } else {
+            match maxmind::read(self, &wanted).await {
+                Ok(content) => Some((wanted, content)),
+                Err(error) => {
+                    tracing::error!(%error, "the GeoIP database cannot be loaded");
+                    return;
+                }
+            }
+        };
+        let paths = self.options.geoip_databases.clone();
+        let open = move || GeoDatabases::open(&paths, downloaded);
+        match tokio::task::spawn_blocking(open).await {
+            Ok(databases) => self.geo.store(Arc::new(databases)),
+            Err(error) => tracing::error!(%error, "the GeoIP databases cannot be opened"),
+        }
+    }
+
+    /// Tells all servers to reload. They do so on their own after a while if this fails.
+    pub async fn publish_change(&self) {
+        let raised = self.redis.clone().incr::<_, _, i64>(VERSION, 1).await;
+        if let Err(error) = raised {
+            tracing::warn!(%error, "other servers learn about the change later");
+        }
+    }
+
+    /// Moves everything counted so far to the database, for work that cannot wait for the interval.
+    pub async fn store_counts(&self) -> anyhow::Result<()> {
+        counter::drain(&mut self.redis.clone(), &self.db).await
+    }
+
+    /// Asks for new priorities right away, instead of in the next operation interval.
+    pub async fn request_priorities(&self) {
+        let requested = self.redis.clone().set::<_, _, ()>(PRIORITIES_REQUESTED, 1).await;
+        if let Err(error) = requested {
+            tracing::warn!(%error, "priorities are worked out in the next interval");
+        }
+    }
+
+    /// Keeps the snapshot current until the server stops. An old snapshot stays in use as long as
+    /// the database cannot be reached.
+    pub async fn follow_changes(self: Arc<Self>, stop: CancellationToken) {
+        let mut redis = self.redis.clone();
+        let mut loaded = self.first_version;
+        let mut checks = 0;
+        while stop.run_until_cancelled(tokio::time::sleep(CHECK_INTERVAL)).await.is_some() {
+            checks += 1;
+            let version = redis.get(VERSION).await.unwrap_or(loaded);
+            if version == loaded && checks < CHECKS_PER_RELOAD {
+                continue;
+            }
+            match self.reload().await {
+                Ok(()) => (loaded, checks) = (version, 0),
+                Err(error) => tracing::error!(%error, "changes cannot be loaded"),
+            }
+        }
+    }
+}

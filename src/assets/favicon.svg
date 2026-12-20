@@ -1,0 +1,9 @@
+<!-- The ring of src/components/logo.tsx, a little heavier as it is so small. public/favicon.ico is
+     this picture at 16, 32 and 48 pixels. -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" role="img" aria-label="reoxide Ad Server">
+  <rect width="32" height="32" rx="8" fill="#cff2ea"/>
+  <g fill="none" stroke-width="15" stroke-linecap="round" transform="translate(5 5) scale(.275)">
+    <circle cx="40" cy="40" r="26" stroke="#0e3a3b" stroke-dasharray="87.6 200" transform="rotate(322 40 40)"/>
+    <circle cx="40" cy="40" r="26" stroke="#d9531e" stroke-dasharray="34.9 200" transform="rotate(200 40 40)"/>
+  </g>
+</svg>

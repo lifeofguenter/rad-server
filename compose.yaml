@@ -1,0 +1,107 @@
+# For trying it on this computer. Keys and passwords are in here, so nothing is reachable from other
+# computers. For production see docs/configuration.md.
+
+name: reoxide-ad-server
+
+x-server: &server
+  build: .
+  image: reoxide-server
+  environment:
+    DATABASE_URL: postgres://reoxide:reoxide@postgres/reoxide
+    REDIS_URL: redis://redis
+    SECRET: only-for-trying-it-on-this-computer
+    DELIVERY_URL: http://localhost:${REOXIDE_PORT:-8090}
+    # Another host name than the admin, as uploaded ads contain scripts.
+    FILES_URL: http://127.0.0.1:${REOXIDE_FILES_PORT:-8091}/ads
+    S3_BUCKET: ads
+    AWS_ENDPOINT_URL: http://storage:9000
+    AWS_ACCESS_KEY_ID: reoxide-local
+    AWS_SECRET_ACCESS_KEY: reoxide-local-secret
+
+services:
+  server:
+    <<: *server
+    ports: ["127.0.0.1:${REOXIDE_PORT:-8090}:8080"]
+    restart: unless-stopped
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+      redis: { condition: service_healthy }
+      bucket: { condition: service_completed_successfully }
+
+  # A page of a website with ads, to try the server with.
+  sample:
+    <<: *server
+    command: sample
+    ports: ["127.0.0.1:${REOXIDE_SAMPLE_PORT:-8094}:8080"]
+    restart: unless-stopped
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+      redis: { condition: service_healthy }
+      bucket: { condition: service_completed_successfully }
+
+  migrate:
+    <<: *server
+    command: migrate
+    depends_on:
+      postgres: { condition: service_healthy }
+
+  postgres:
+    image: postgres:18-alpine
+    environment: { POSTGRES_USER: reoxide, POSTGRES_PASSWORD: reoxide }
+    ports: ["127.0.0.1:${REOXIDE_POSTGRES_PORT:-8092}:5432"]
+    volumes: ["postgres:/var/lib/postgresql"]
+    healthcheck:
+      # Over TCP, as it does not listen there before it is set up.
+      test: pg_isready --host 127.0.0.1 --username reoxide
+      interval: 1s
+      retries: 60
+
+  redis:
+    image: redis:8-alpine
+    command: redis-server --appendonly yes
+    ports: ["127.0.0.1:${REOXIDE_REDIS_PORT:-8093}:6379"]
+    volumes: ["redis:/data"]
+    healthcheck:
+      test: redis-cli ping
+      interval: 1s
+      retries: 60
+
+  storage:
+    image: &storage rustfs/rustfs:1.0.7
+    command: /data
+    environment:
+      RUSTFS_ADDRESS: ":9000"
+      RUSTFS_ACCESS_KEY: reoxide-local
+      RUSTFS_SECRET_KEY: reoxide-local-secret
+    ports: ["127.0.0.1:${REOXIDE_FILES_PORT:-8091}:9000"]
+    volumes: ["files:/data"]
+    healthcheck:
+      test: curl --silent --fail http://127.0.0.1:9000/health/ready
+      interval: 1s
+      retries: 60
+
+  # Creates the bucket. Everybody can read the files in it, as through a CDN.
+  bucket:
+    image: *storage
+    depends_on:
+      storage: { condition: service_healthy }
+    entrypoint: ["/bin/sh", "-euc"]
+    command:
+      - |
+        s3() {
+          curl --silent --show-error --fail --output /dev/null --user reoxide-local:reoxide-local-secret \
+            --aws-sigv4 aws:amz:us-east-1:s3 "$$@"
+        }
+        bucket=http://storage:9000/ads
+        s3 --head "$$bucket" 2> /dev/null || s3 --request PUT "$$bucket"
+        s3 --request PUT "$$bucket?policy" --data '{"Version": "2012-10-17", "Statement": [{
+          "Effect": "Allow", "Principal": {"AWS": ["*"]}, "Action": ["s3:GetObject"],
+          "Resource": ["arn:aws:s3:::ads/*"]}]}'
+        s3 --request PUT "$$bucket?cors" --data '<CORSConfiguration><CORSRule>
+          <AllowedOrigin>*</AllowedOrigin><AllowedMethod>GET</AllowedMethod>
+          </CORSRule></CORSConfiguration>'
+
+volumes:
+  postgres:
+  redis:
+  files:

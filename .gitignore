@@ -1,0 +1,9 @@
+/target/
+/node_modules/
+/playwright-report/
+/test-results/
+/crates/webui/dist/*
+!/crates/webui/dist/.gitkeep
+/data/
+.env
+.DS_Store
