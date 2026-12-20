@@ -1,0 +1,21 @@
+{
+  "$schema": "./node_modules/oxlint/configuration_schema.json",
+  "plugins": ["typescript", "react", "jsx-a11y", "import", "unicorn", "oxc"],
+  "categories": { "correctness": "error" },
+  "rules": {
+    "react/exhaustive-deps": "error",
+    "react/rules-of-hooks": "error",
+    "react/set-state-in-effect": "error",
+    "no-unused-vars": ["error", { "argsIgnorePattern": "^_$", "varsIgnorePattern": "^_$", "ignoreRestSiblings": true }],
+    "jsx-a11y/label-has-associated-control": ["error", { "controlComponents": ["Checkbox", "Input", "Select"], "depth": 3 }],
+    "jsx-a11y/no-autofocus": "off",
+    "jsx-a11y/prefer-tag-over-role": "off"
+  },
+  "overrides": [
+    {
+      "files": ["e2e/**"],
+      "rules": { "react/rules-of-hooks": "off", "no-empty-pattern": "off" }
+    }
+  ],
+  "ignorePatterns": ["crates", "src/api/types", "target", "test-results", "playwright-report"]
+}

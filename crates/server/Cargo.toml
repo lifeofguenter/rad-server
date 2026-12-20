@@ -1,0 +1,79 @@
+[package]
+name = "reoxide-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow = "1.0.105"
+arc-swap = "1.9.5"
+argon2 = "0.6.0"
+axum = { version = "0.8.9", features = ["macros", "multipart"] }
+base64 = "0.23.1"
+chacha20poly1305 = "0.11.0"
+chrono = { version = "0.4.46", features = ["serde"] }
+chrono-tz = "0.10.4"
+clap = { version = "4.6.10", features = ["derive", "env"] }
+cookie = "0.18.4"
+dns-lookup = "4.0.2"
+dotenvy = "0.15.7"
+flate2 = "1.1.11"
+futures-util = "0.3"
+hkdf = "0.13.0"
+html-escape = "0.3.1"
+imagesize = "0.15.0"
+indexmap = "2.15.0"
+infer = "0.22.0"
+ipnet = "2.12.3"
+lettre = { version = "0.11.26", default-features = false, features = ["builder", "smtp-transport", "tokio1-rustls", "ring", "webpki-roots", "hostname"] }
+linkify = "0.12.0"
+maud = "0.28.0"
+maxminddb = "0.34.0"
+mime_guess = "2.0.5"
+minifier = "0.5.0"
+moka = { version = "0.12.16", features = ["future"] }
+object_store = { version = "0.14.3", default-features = false, features = ["aws"] }
+parking_lot = "0.13.0"
+qrcode = { version = "0.15.0", default-features = false, features = ["svg"] }
+quick-xml = "0.42"
+rand = "0.10.5"
+redis = { version = "1.8.5", features = ["tokio-comp", "connection-manager"] }
+regex = "1.13.2"
+reoxide-core = { version = "0.1.0", path = "../core" }
+reoxide-entity = { version = "0.1.0", path = "../entity" }
+reoxide-migration = { version = "0.1.0", path = "../migration" }
+reoxide-webui = { version = "0.1.0", path = "../webui" }
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "stream"] }
+rust_decimal = "1.43.0"
+rust_xlsxwriter = { version = "0.106.0", features = ["chrono"] }
+sea-orm = { version = "2.0.4", default-features = false, features = ["macros", "with-chrono", "with-json", "with-rust_decimal", "runtime-tokio-rustls", "sqlx-postgres", "with-uuid"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+sha2 = "0.11.3"
+subtle = "2.6.1"
+tar = "0.4.47"
+thiserror = "2.0.21"
+tokio = { version = "1.54.2", features = ["full"] }
+tokio-util = { version = "0.7.20", features = ["rt"] }
+totp-rs = { version = "6.0.0", features = ["otpauth"] }
+tower-http = { version = "0.7.1", features = ["trace", "compression-gzip", "compression-br", "set-header", "limit", "timeout", "catch-panic", "request-id"] }
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", features = ["env-filter", "json"] }
+ts-rs = { version = "12.0.1", features = ["no-serde-warnings", "chrono-impl", "serde-json-impl"] }
+url = "2.5.9"
+uuid = { version = "1.29.3", features = ["v7", "serde"] }
+validator = { version = "0.21.0", features = ["derive"] }
+webauthn-rs = { version = "0.6.3", default-features = false, features = ["conditional-ui", "danger-allow-state-serialisation"] }
+woothee = "0.13.0"
+zip = { version = "9.10.0", default-features = false, features = ["deflate"] }
+
+[dev-dependencies]
+proptest = "1.12.0"
+reqwest = { version = "0.13.5", default-features = false, features = ["json", "cookies", "multipart"] }
+tempfile = "3.27.0"
+testcontainers-modules = { version = "0.16.0", features = ["postgres", "redis", "rustfs"] }
+webauthn-authenticator-rs = { version = "0.6.3", default-features = false, features = ["softpasskey"] }

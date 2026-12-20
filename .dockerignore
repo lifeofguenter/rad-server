@@ -1,0 +1,13 @@
+*
+!Cargo.toml
+!Cargo.lock
+!crates
+crates/webui/dist
+crates/*/tests
+!package.json
+!package-lock.json
+!index.html
+!tsconfig.json
+!vite.config.ts
+!public
+!src

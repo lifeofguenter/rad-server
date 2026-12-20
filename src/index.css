@@ -1,0 +1,131 @@
+@import "tailwindcss";
+@import "@fontsource-variable/inter";
+@import "@fontsource-variable/manrope";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+/*
+ * `dark` on the page is its theme. The band at the top has it too, in both themes, so everything in it
+ * uses the light on dark colors. Only the band itself differs, which is why --head is set apart.
+ */
+:root {
+  color-scheme: light;
+  --head: #0e3a3b;
+  --background: #edf5f3;
+  --card: #ffffff;
+  --foreground: #0e3a3b;
+  --secondary-foreground: #3f5e5c;
+  --muted-foreground: #557370;
+  --border: #c9ddd8;
+  /* Edges of controls need more contrast than lines between rows. */
+  --input: #6d8c88;
+  --primary: #c2460f;
+  --primary-foreground: #ffffff;
+  --success: #0f7a5a;
+  --warning: #8a5a00;
+  --destructive: #b0182b;
+  --destructive-foreground: #ffffff;
+  /* Only for the logo: the ring and the name, its short arc, the "re", and "Ad Server". */
+  --brand: #0e3a3b;
+  --brand-arc: #d9531e;
+  --brand-re: #c2460f;
+  --brand-note: #557370;
+  /* Behind windows, and behind ads, which are made for the pages of others. */
+  --overlay: rgb(7 35 36 / 50%);
+  --canvas: #ffffff;
+  /* The arrow of a select box: "chevron-down" of Lucide in the color of the text. */
+  --chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%230e3a3b' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+}
+
+.dark {
+  color-scheme: dark;
+  --background: #0a2b2c;
+  --card: #0e3a3b;
+  --foreground: #e6f7f3;
+  --secondary-foreground: #a8cfc8;
+  --muted-foreground: #86b3ac;
+  --border: #1f5556;
+  --input: #5f8f89;
+  --primary: #ff8a4c;
+  --primary-foreground: #0a2b2c;
+  --success: #7fe0b8;
+  --warning: #f5c66b;
+  --destructive: #ffa3a8;
+  --destructive-foreground: #0a2b2c;
+  --brand: #cff2ea;
+  --brand-arc: #ff8a4c;
+  --brand-re: #ff8a4c;
+  --brand-note: #a8cfc8;
+  --overlay: rgb(3 18 19 / 70%);
+  --chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23e6f7f3' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+}
+
+:root.dark {
+  --head: #072324;
+}
+
+@theme inline {
+  --color-head: var(--head);
+  --color-background: var(--background);
+  --color-card: var(--card);
+  --color-foreground: var(--foreground);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-success: var(--success);
+  --color-warning: var(--warning);
+  --color-destructive: var(--destructive);
+  --color-destructive-foreground: var(--destructive-foreground);
+  --color-brand: var(--brand);
+  --color-brand-arc: var(--brand-arc);
+  --color-brand-re: var(--brand-re);
+  --color-brand-note: var(--brand-note);
+  --color-overlay: var(--overlay);
+  --color-canvas: var(--canvas);
+  --font-sans: "Inter Variable", system-ui, sans-serif;
+  --font-display: "Manrope Variable", "Inter Variable", system-ui, sans-serif;
+  /* The only radius there is. */
+  --radius-sm: 0.125rem;
+}
+
+@layer base {
+  * {
+    border-color: var(--border);
+  }
+
+  html {
+    /* Bars at the bottom never cover what has the focus. */
+    scroll-padding-bottom: 5rem;
+  }
+
+  body {
+    background: var(--background);
+    color: var(--foreground);
+    font-size: 0.875rem;
+    line-height: 1.25rem;
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--primary);
+    outline-offset: 2px;
+  }
+
+  button:not(:disabled),
+  [role="button"],
+  label:has(input:not(:disabled)) {
+    cursor: pointer;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    *,
+    ::before,
+    ::after {
+      animation-duration: 0.01ms !important;
+      /* Any duration makes inherited colors change one level of elements after the other. */
+      transition-duration: 0s !important;
+    }
+  }
+}

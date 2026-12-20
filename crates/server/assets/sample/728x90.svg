@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="728" height="90" viewBox="0 0 728 90">
+  <rect width="728" height="90" fill="#0e3a3b"/>
+  <g fill="none" stroke-width="14" stroke-linecap="round" transform="translate(64 45) scale(0.8)">
+    <circle r="26" stroke="#cff2ea" stroke-dasharray="87.6 200" transform="rotate(322)"/>
+    <circle r="26" stroke="#f0763f" stroke-dasharray="34.9 200" transform="rotate(200)"/>
+  </g>
+  <g fill="#fff" font-family="Helvetica, Arial, sans-serif" text-anchor="start">
+    <text x="124" y="42" font-size="30" font-weight="700">Sample banner</text>
+    <text x="124" y="70" font-size="18">728 x 90</text>
+  </g>
+</svg>
