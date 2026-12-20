@@ -114,6 +114,7 @@ mod tests {
         assert_eq!(hourly.id(at("2026-12-20T01:30:00Z")), 1);
         assert_eq!(hourly.id(at("2026-12-19T23:59:59Z")), 167);
         assert_eq!(hourly.per_week(), 168);
+        assert_eq!(hourly.minutes(), 60);
         assert_eq!(hourly.previous_id(0), 167);
     }
 

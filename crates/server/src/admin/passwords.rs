@@ -119,16 +119,17 @@ pub async fn send_link(
             ),
         ),
     };
+    // Links must not end up in the event log, where others could use them.
+    let config =
+        crate::settings::Email { log_outgoing: false, ..app.mailer.fixed(&settings.email) };
     let email = Email {
         kind: "password_mailed",
         object_id: user.id,
-        from: Person::new(&settings.email.from_name, &settings.email.from_address),
+        from: Person::new(&config.from_name, &config.from_address),
         to: Person::new(&user.name, &user.email),
         subject,
         text: format!("Dear {},\n\n{text}\n", one_line(&user.name)),
     };
-    // Links must not end up in the event log, where others could use them.
-    let config = crate::settings::Email { log_outgoing: false, ..settings.email.clone() };
     let is_sent = app.mailer.send(&app.db, &config, &email).await;
     Ok((!is_sent).then_some(link))
 }

@@ -190,6 +190,114 @@ describe("second factor", () => {
   });
 });
 
+describe("forgotten password", () => {
+  test("a link is sent to the email address, and the login is a click away", async () => {
+    const sent = answer({ ...NOBODY, "POST /password-links": null });
+    const { user } = open("/");
+    await user.click(await screen.findByRole("button", { name: "Forgot password" }));
+    await user.type(await screen.findByLabelText("Email address"), "maria@example.com");
+    await user.click(screen.getByRole("button", { name: "Send" }));
+    expect(await screen.findByText("If there is a user with this address, an email is on its way.")).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Send" })).not.toBeInTheDocument();
+    expect(sent.find(({ method }) => method === "POST")?.body).toEqual({ email: "maria@example.com" });
+    await user.click(screen.getByRole("button", { name: "Back" }));
+    expect(await screen.findByLabelText("Username")).toBeVisible();
+  });
+
+  test("an address the server refuses says why", async () => {
+    answer({
+      ...NOBODY,
+      "POST /password-links": refusal(422, "Please check the marked fields", { email: "Not an email address" }),
+    });
+    const { user } = open("/");
+    await user.click(await screen.findByRole("button", { name: "Forgot password" }));
+    await user.type(await screen.findByLabelText("Email address"), "maria@localhost");
+    await user.click(screen.getByRole("button", { name: "Send" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Not an email address");
+    expect(screen.getByRole("button", { name: "Send" })).toBeVisible();
+  });
+});
+
+describe("new password", () => {
+  test("is typed twice the same, then the second factor leads to the first page", async () => {
+    const sent = answer({
+      "GET /password-links/abc": { username: "maria", is_new: true, min_length: 12 },
+      "PUT /password-links/abc": ({ body }) =>
+        (body as { password: string }).password.length < 12
+          ? refusal(422, "Please check the marked fields", { password: "At least 12 characters" })
+          : HALF,
+      "POST /session/second-factor": MANAGER,
+      "GET /session": MANAGER,
+      "GET /zones": [],
+      "GET /dashboard": {
+        days: [],
+        previous_impressions: 0,
+        previous_clicks: 0,
+        has_campaigns: false,
+        campaigns: [],
+        changes: [],
+      },
+    });
+    const { user, router } = open("/password/abc");
+    const password = await screen.findByLabelText("New password (at least 12 characters)");
+    expect(screen.getByRole("heading", { level: 1, name: "Set a password" })).toBeInTheDocument();
+    expect(screen.getByText("maria")).toBeVisible();
+    await user.type(password, "a new password");
+    await user.type(screen.getByLabelText("Repeat password"), "another password");
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    expect(screen.getByRole("alert")).toHaveTextContent("The passwords do not match");
+    expect(sent).toHaveLength(1);
+
+    await user.clear(password);
+    await user.type(password, "too short");
+    await user.clear(screen.getByLabelText("Repeat password"));
+    await user.type(screen.getByLabelText("Repeat password"), "too short");
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("At least 12 characters");
+
+    await user.clear(password);
+    await user.type(password, "a new password");
+    await user.clear(screen.getByLabelText("Repeat password"));
+    await user.type(screen.getByLabelText("Repeat password"), "a new password");
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    expect(await screen.findByText("The password is set")).toBeVisible();
+    await user.type(await screen.findByLabelText("Code of the authenticator app"), "123456");
+    await user.click(screen.getByRole("button", { name: "Log in" }));
+    expect(await screen.findByText("No campaigns")).toBeVisible();
+    expect(router.state.location.pathname).toBe("/");
+    expect(sent.filter(({ method }) => method === "PUT").map(({ body }) => body)).toEqual([
+      { password: "too short" },
+      { password: "a new password" },
+    ]);
+  });
+
+  test("of a user who has one already is a change", async () => {
+    answer({ "GET /password-links/abc": { username: "maria", is_new: false, min_length: 12 } });
+    open("/password/abc");
+    expect(await screen.findByRole("heading", { level: 1, name: "Change the password" })).toBeInTheDocument();
+  });
+
+  test("with a link that is no longer valid leads to the login", async () => {
+    answer({ ...NOBODY, "GET /password-links/old": refusal(404, "Not found") });
+    const { user, router } = open("/password/old");
+    expect(await screen.findByRole("alert")).toHaveTextContent("This link is no longer valid.");
+    await user.click(screen.getByRole("button", { name: "Log in" }));
+    expect(await screen.findByLabelText("Username")).toBeVisible();
+    expect(router.state.location.pathname).toBe("/");
+  });
+
+  test("can begin again with the password", async () => {
+    answer({ ...NOBODY, "GET /password-links/abc": { username: "maria", is_new: false, min_length: 12 }, "PUT /password-links/abc": HALF });
+    const { user, router } = open("/password/abc");
+    await user.type(await screen.findByLabelText("New password (at least 12 characters)"), "a new password");
+    await user.type(screen.getByLabelText("Repeat password"), "a new password");
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    await user.click(await screen.findByRole("button", { name: "Back" }));
+    expect(await screen.findByLabelText("Username")).toBeVisible();
+    expect(router.state.location.pathname).toBe("/");
+  });
+});
+
 describe("own second factor", () => {
   const passkey = (id: number, name: string) => ({
     id,

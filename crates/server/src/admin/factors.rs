@@ -766,6 +766,7 @@ async fn renew_recovery_codes(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::response::IntoResponse;
 
     #[test]
     fn passkeys_need_a_host_name_and_a_safe_connection() {
@@ -805,5 +806,19 @@ mod tests {
                    Gecko) Chrome/143.0.0.0 Safari/537.36";
         assert_eq!(named(mac), "Chrome on macOS");
         assert_eq!(named("curl"), "Passkey");
+        let crawler = "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)";
+        assert_eq!(named(crawler), "Passkey", "a browser without a system");
+    }
+
+    #[tokio::test]
+    async fn names_of_passkeys_are_short_but_not_empty() {
+        let problem = async |wanted: &str| {
+            let response = super::name(wanted).unwrap_err().into_response();
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            serde_json::from_slice::<Value>(&body).unwrap()["fields"]["name"].clone()
+        };
+        assert_eq!(problem("").await, "Required");
+        assert_eq!(problem(&"ä".repeat(101)).await, "At most 100 characters");
+        assert_eq!(super::name(&"ä".repeat(100)).unwrap(), "ä".repeat(100));
     }
 }

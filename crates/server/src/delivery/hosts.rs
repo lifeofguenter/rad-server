@@ -68,4 +68,12 @@ mod tests {
         }
         assert_eq!(asked.load(Ordering::SeqCst), 3);
     }
+
+    #[tokio::test]
+    async fn an_address_without_a_name_has_none() {
+        // 192.0.2.0/24 is for documentation and has no names, whether the name server answers in
+        // time or not.
+        let names = HostNames::default();
+        assert_eq!(names.lookup("192.0.2.1".parse().unwrap()).await, "");
+    }
 }

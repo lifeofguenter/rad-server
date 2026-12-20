@@ -1,4 +1,4 @@
-import { useMutation } from "@tanstack/react-query";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { CircleAlert, CircleCheck } from "lucide-react";
 import { Navigate, useNavigate, useParams } from "react-router";
 
@@ -18,6 +18,7 @@ import { Frame, Labeled, LabeledInput, PasswordInput, problemOf, SecondStep } fr
 export function Setup() {
   const { code } = useParams();
   const navigate = useNavigate();
+  const client = useQueryClient();
   const path = `/setup/${encodeURIComponent(code ?? "")}`;
   const start = useApi<Start>("/start");
   const check = useApi<SystemCheck>(code ? path : null);
@@ -25,7 +26,11 @@ export function Setup() {
     mutationFn: (form) => api.post(path, form),
   });
   if (create.data) {
-    const leave = () => void navigate("/", { replace: true });
+    const leave = () => {
+      // There is an administrator now, which the login has to ask about again.
+      client.removeQueries({ queryKey: ["/start"] });
+      void navigate("/", { replace: true });
+    };
     return <SecondStep half={create.data} to="/" onBack={leave} />;
   }
   if (start.data && !start.data.needs_setup) return <Navigate to="/" replace />;

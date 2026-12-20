@@ -34,7 +34,8 @@ Licensed GPL-3.0; Revive is GPL-2.0-or-later, which permits this.
 
 ## Commands
 
-Tests start Postgres, Redis and S3 storage in Docker by themselves.
+Tests start Postgres, Redis and S3 storage in Docker by themselves, and Mailpit with SpamAssassin for
+`crates/server/tests/emails.rs`, which checks every kind of email.
 
 ```sh
 cargo test --workspace                                   # also writes src/api/types
@@ -48,6 +49,7 @@ npm run test:browser -- e2e/delivery.spec.ts             # needs npm run build a
 
 npm test -- --coverage
 cargo llvm-cov --workspace                               # 0.8.6 or newer, older ones miss tests
+cargo +nightly llvm-cov --workspace --branch             # branches too, as CI does (see COVERAGE_TOOLCHAIN)
 ```
 
 For development run `cargo run -- serve` (setup: `README.md`, options: `docs/configuration.md`) and

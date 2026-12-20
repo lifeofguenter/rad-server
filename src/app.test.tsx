@@ -1,5 +1,5 @@
 import { screen, waitFor, within } from "@testing-library/react";
-import { describe, expect, test } from "vitest";
+import { describe, expect, test, vi } from "vitest";
 
 import type { BannerRules } from "@/api/types/BannerRules";
 import type { Current } from "@/api/types/Current";
@@ -311,6 +311,45 @@ describe("lists", () => {
     expect(screen.getByRole("columnheader", { name: "Zone" })).toHaveAttribute("aria-sort", "descending");
     await user.click(screen.getByRole("button", { name: "Next" }));
     expect(screen.getByRole("link", { name: "Zone 1" })).toBeVisible();
+  });
+});
+
+describe("problems", () => {
+  test("an address that leads nowhere says so, and leads home", async () => {
+    answer({ "GET /session": MANAGER, "GET /dashboard": refusal(404, "Not part of this test") });
+    const { user, router } = open("/nowhere");
+    expect(await screen.findByRole("heading", { level: 1, name: "Page not found" })).toBeVisible();
+    await user.click(within(screen.getByRole("main")).getByRole("link", { name: "Home" }));
+    await waitFor(() => expect(router.state.location.pathname).toBe("/"));
+    expect(await screen.findByText("Not part of this test")).toBeVisible();
+  });
+
+  test("a session that cannot be loaded says why, and can be loaded again", async () => {
+    let calls = 0;
+    answer({
+      "GET /session": () => (++calls === 1 ? refusal(403, "Blocked by the firewall") : MANAGER),
+      "GET /zones": [],
+    });
+    const { user } = open("/zones");
+    expect(await screen.findByRole("alert")).toHaveTextContent("Blocked by the firewall");
+    await user.click(screen.getByRole("button", { name: "Try again" }));
+    expect(await screen.findByText("No zones")).toBeVisible();
+    expect(calls).toBe(2);
+  });
+
+  test("a page that breaks is replaced by a way to load the interface again", async () => {
+    const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+    const reload = vi.fn();
+    vi.spyOn(window, "location", "get").mockReturnValue({ ...window.location, reload });
+    // Not a list, which no page can show.
+    answer({ "GET /session": MANAGER, "GET /zones": { zones: [] } });
+    const { user } = open("/zones");
+    expect(await screen.findByRole("alert")).toHaveTextContent("This page could not be shown");
+    // The menu is still there.
+    expect(screen.getByRole("navigation", { name: "Main" })).toBeVisible();
+    expect(logged).toHaveBeenCalledWith(expect.any(TypeError));
+    await user.click(screen.getByRole("button", { name: "Reload" }));
+    expect(reload).toHaveBeenCalledTimes(1);
   });
 });
 

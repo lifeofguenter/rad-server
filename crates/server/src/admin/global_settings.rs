@@ -39,6 +39,9 @@ pub struct SettingsView {
     pub delivery_url: String,
     pub admin_url: String,
     pub can_send_email: bool,
+    /// Sender of all emails, if the server was started with one. It replaces `from_name` and
+    /// `from_address` then.
+    pub fixed_sender: Option<String>,
 }
 
 fn check(settings: &Settings) -> Result<(), ValidationErrors> {
@@ -128,8 +131,29 @@ fn view(app: &App, settings: Settings) -> SettingsView {
         delivery_url: app.options.delivery_url.clone(),
         admin_url: app.options.admin_address().to_owned(),
         can_send_email: app.options.smtp_url.is_some(),
+        fixed_sender: app.options.smtp_from.as_ref().map(ToString::to_string),
     }
 }
+
+/// What the server was started with cannot be changed here.
+fn keep_fixed(app: &App, before: &Settings, after: &Settings) -> Result<(), Error> {
+    if app.options.smtp_from.is_none() {
+        return Ok(());
+    }
+    let (before, after) = (&before.email, &after.email);
+    for (name, is_same) in [
+        ("from_name", before.from_name == after.from_name),
+        ("from_address", before.from_address == after.from_address),
+    ] {
+        if !is_same {
+            return Err(Error::field(name, FIXED));
+        }
+    }
+    Ok(())
+}
+
+/// Why something that the server was started with cannot be changed.
+const FIXED: &str = "Set where the server is started";
 
 async fn show(State(app): State<Arc<App>>, actor: Actor) -> Result<Json<SettingsView>, Error> {
     actor.admin()?;
@@ -163,6 +187,7 @@ async fn update(
     let settings =
         Settings::deserialize(&groups).map_err(|error| Error::Malformed(error.to_string()))?;
     check(&settings)?;
+    keep_fixed(&app, &before, &settings)?;
     settings.save_groups(&db, |group| changed.contains(group)).await?;
     let subject = audit::Subject {
         context: "settings",
@@ -193,6 +218,8 @@ pub struct GeotargetingView {
     pub checked_at: Option<DateTime<Utc>>,
     /// Why there was no newer database the last time.
     pub problem: String,
+    /// Whether the server was started with the account, which cannot be changed here then.
+    pub is_fixed: bool,
 }
 
 /// An account at MaxMind. Without one, its database is removed.
@@ -214,12 +241,16 @@ async fn show_geotargeting(
 ) -> Result<Json<GeotargetingView>, Error> {
     actor.admin()?;
     let maxmind = MaxMind::load(&app.db).await?;
+    let fixed = app.options.maxmind_account();
+    // An account that has not been tried yet has no time and no problem.
+    let is_tried = fixed.is_none_or(|(id, _)| id == maxmind.account_id) && maxmind.is_set();
     Ok(Json(GeotargetingView {
         databases: app.geo.load().describe(),
-        has_license_key: maxmind.is_set(),
-        checked_at: maxmind.is_set().then_some(maxmind.checked_at),
-        account_id: maxmind.account_id,
-        problem: maxmind.problem,
+        has_license_key: fixed.is_some() || maxmind.is_set(),
+        checked_at: is_tried.then_some(maxmind.checked_at),
+        account_id: fixed.map_or(maxmind.account_id, |(id, _)| id.to_owned()),
+        problem: if is_tried { maxmind.problem } else { String::new() },
+        is_fixed: fixed.is_some(),
     }))
 }
 
@@ -234,6 +265,9 @@ async fn update_geotargeting(
         maxmind_account_id: &'a str,
     }
     actor.admin()?;
+    if app.options.maxmind_account().is_some() {
+        return Err(Error::Refused(FIXED.into()));
+    }
     let before = MaxMind::load(&app.db).await?;
     if form.account_id.is_empty() {
         if !form.license_key.is_empty() {
@@ -289,5 +323,26 @@ mod tests {
         wrong(|s| s.cookies.domain = "a;b".into(), "domain");
         wrong(|s| s.logging.ignore_user_agents = vec![" ".into()], "ignore_user_agents");
         wrong(|s| s.fallback.image_url = "javascript:1".into(), "image_url");
+    }
+
+    #[test]
+    fn values_have_limits_on_their_length() {
+        let wrong = |change: fn(&mut Settings), field: &str| {
+            let mut settings = Settings::default();
+            change(&mut settings);
+            let errors = check(&settings).unwrap_err();
+            assert_eq!(errors.field_errors().into_keys().collect::<Vec<_>>(), [field]);
+        };
+        wrong(|s| s.delivery.link_rel = "a".repeat(101), "link_rel");
+        wrong(|s| s.cookies.domain = "a".repeat(254), "domain");
+        wrong(|s| s.cookies.domain = "ads example.com".into(), "domain");
+        wrong(|s| s.logging.ignore_hosts = vec!["192.0.2.1".into(); 1001], "ignore_hosts");
+        let mut settings = Settings::default();
+        settings.delivery.link_rel = "a".repeat(100);
+        settings.cookies.domain = "a".repeat(253);
+        settings.logging.ignore_hosts = vec!["192.0.2.1".into(); 1000];
+        assert!(check(&settings).is_ok());
+        settings.cookies.domain = ".ads-1.example.com".into();
+        assert!(check(&settings).is_ok());
     }
 }

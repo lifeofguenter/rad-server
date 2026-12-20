@@ -172,3 +172,20 @@ impl Formats {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rows_may_be_longer_than_their_headers() {
+        let table = Table {
+            title: None,
+            headers: vec!["Name".into()],
+            rows: vec![vec![Cell::Text("a".into()), Cell::Integer(1), Cell::Empty]],
+        };
+        let sheet = Sheet { name: "Sheet".into(), parameters: Vec::new(), tables: vec![table] };
+        let file = write("Title", &[sheet]).unwrap();
+        assert!(file.starts_with(b"PK"));
+    }
+}

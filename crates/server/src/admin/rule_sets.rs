@@ -497,6 +497,7 @@ async fn copy_banner_rules(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::response::IntoResponse;
 
     fn rules(json: serde_json::Value) -> Vec<Rule> {
         serde_json::from_value(json).unwrap()
@@ -519,6 +520,29 @@ mod tests {
         };
         assert!(is_ok(countries(&["SE"])));
         assert!(!is_ok(countries(&[])), "would never be shown");
+        let times = |kind: &str, values: &[u8]| {
+            serde_json::json!({
+                "logical": "and", "type": kind, "op": "any_of", "values": values,
+                "timezone": "Europe/Stockholm",
+            })
+        };
+        for kind in ["day", "hour"] {
+            assert!(is_ok(times(kind, &[1])), "{kind}");
+            assert!(!is_ok(times(kind, &[])), "{kind}");
+        }
+    }
+
+    #[tokio::test]
+    async fn there_is_a_limit_to_rules() {
+        let source = serde_json::json!({
+            "logical": "and", "type": "source", "op": "is", "value": "x"
+        });
+        let many = |count: usize| rules(serde_json::Value::Array(vec![source.clone(); count]));
+        assert!(check(&many(MAX_RULES)).is_ok());
+        let response = check(&many(MAX_RULES + 1)).unwrap_err().into_response();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let problem: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(problem["fields"], serde_json::json!({ "rules": "At most 200 rules" }));
     }
 
     #[test]

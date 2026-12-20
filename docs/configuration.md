@@ -19,6 +19,8 @@ Every setting is a variable, or an option of `reoxide-server serve` (see `--help
 | `TRUSTED_PROXIES` | Networks whose `X-Forwarded-For` header is believed, separated by commas. |
 | `GEOIP_DATABASES` | Your own MaxMind databases (`.mmdb`), separated by commas. Replaced files are picked up. See [Places](#places). |
 | `SMTP_URL` | For example `smtps://user:password@mail.example.com`. Without it no email is sent. |
+| `SMTP_FROM` | Sender of all emails, such as `Ad Operations <ads@example.com>`. It replaces the sender under Settings, Email. Replies to emails in the name of a manager still reach the manager. |
+| `MAXMIND_ACCOUNT_ID`, `MAXMIND_LICENSE_KEY` | An account at MaxMind, both or neither. It replaces the one under Settings, Geotargeting. See [Places](#places). |
 | `STORE_INTERVAL` | Seconds until counts move from Redis to Postgres and show up in statistics. 60 by default. |
 | `ROLES` | `delivery,admin,maintenance` by default. Split them to run several servers. |
 
@@ -69,7 +71,9 @@ address, and what is cached stays right.
 Rules about countries, cities and the like need a database, and are only offered if there is one:
 
 1. Create a free account at [MaxMind](https://www.maxmind.com/en/geolite2/signup), and a license key in it.
-2. As an administrator, enter the account ID and the key under Settings, Geotargeting.
+2. As an administrator, enter the account ID and the key under Settings, Geotargeting, or start the
+   server with `MAXMIND_ACCOUNT_ID` and `MAXMIND_LICENSE_KEY`. A key in the settings is stored
+   encrypted; one from the environment is not stored.
 
 The server downloads GeoLite2 City at once and looks for a newer one every day. It needs HTTPS to
 `download.maxmind.com` and to where that leads. The database is in the bucket, encrypted, for all servers.

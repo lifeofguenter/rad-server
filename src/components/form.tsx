@@ -284,17 +284,24 @@ export function NumberRow(props: NumberRowProps) {
 type Options = readonly (readonly [string, string])[];
 
 export function SelectRow({ name, label, required, options, disabled }: FieldProps & { options: Options }) {
-  const { register } = useFormContext();
+  const { control: form } = useFormContext();
   const { id, error, control } = useField(name);
   return (
     <Row label={label} required={required} htmlFor={id}>
-      <Select {...register(name)} {...control} disabled={disabled}>
-        {options.map(([value, text]) => (
-          <option key={value} value={value}>
-            {text}
-          </option>
-        ))}
-      </Select>
+      <Controller
+        name={name}
+        control={form}
+        // Controlled, so that a value whose option only comes with a later answer is still chosen.
+        render={({ field: { value, ...input } }) => (
+          <Select {...input} {...control} value={(value as string | null) ?? ""} disabled={disabled}>
+            {options.map(([value, text]) => (
+              <option key={value} value={value}>
+                {text}
+              </option>
+            ))}
+          </Select>
+        )}
+      />
       {error}
     </Row>
   );
@@ -352,6 +359,8 @@ export function DateRow({ name, label, required }: FieldProps) {
         render={({ field: { value, onChange } }) => (
           <DateInput
             id={field.id}
+            // Lets problems that the server finds with the date be shown here.
+            name={name}
             value={value ?? null}
             onChange={onChange}
             invalid={!!field.error}

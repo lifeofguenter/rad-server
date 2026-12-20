@@ -631,6 +631,55 @@ mod tests {
     }
 
     #[test]
+    fn zones_take_only_the_tags_that_can_show_their_ads() {
+        use TagKind::*;
+        let suiting = |zone| {
+            let all = [Async, Javascript, Iframe, Image, Popup, Layer, Email, Vast];
+            all.into_iter().filter(|kind| kind.suits(zone)).collect::<Vec<_>>()
+        };
+        assert_eq!(suiting(ZoneKind::Popup), [Async, Javascript, Iframe, Image, Popup, Layer]);
+        assert_eq!(suiting(ZoneKind::Text), [Async, Javascript]);
+        assert_eq!(suiting(ZoneKind::Email), [Email]);
+        assert_eq!(suiting(ZoneKind::VideoInline), [Vast]);
+        assert_eq!(suiting(ZoneKind::VideoOverlay), [Vast]);
+    }
+
+    #[test]
+    fn scripts_for_text_ads_have_no_image_without_scripts() {
+        let options = Options::new();
+        let writer =
+            Writer { url: "https://ads.example/d".into(), id: "abc".into(), options: &options };
+        let code = writer.write(TagKind::Javascript, ("zoneid", "5".into()), (None, None), false);
+        assert!(code.ends_with("</script>"), "{code}");
+        assert!(write(TagKind::Javascript, &[]).contains("<noscript><a href="));
+    }
+
+    #[test]
+    fn frames_can_be_transparent() {
+        let code = write(TagKind::Iframe, &[("transparent", "1")]);
+        assert!(code.contains(" allowtransparency=\"true\" allow=\"autoplay\""), "{code}");
+        assert!(!write(TagKind::Iframe, &[("transparent", "0")]).contains("allowtransparency"));
+    }
+
+    #[test]
+    fn conversion_tags_without_variables_ask_for_nothing() {
+        let code = conversion_tag(
+            "https://ads.example/d",
+            7,
+            TrackerTagKind::Javascript,
+            VariableMethod::Js,
+            &[],
+            false,
+        );
+        assert!(
+            code.starts_with(
+                "<script src=\"https://ads.example/d/conversion.js?trackerid=7&amp;cb="
+            ),
+            "{code}"
+        );
+    }
+
+    #[test]
     fn nothing_is_a_number_too() {
         let options = [("padding", "0"), ("hide", "0"), ("trail", "1"), ("offsetx", " ")];
         let options = options.map(|(name, value)| (name.to_owned(), value.to_owned())).into();

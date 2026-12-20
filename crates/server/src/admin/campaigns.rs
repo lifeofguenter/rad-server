@@ -906,6 +906,79 @@ mod tests {
     }
 
     #[test]
+    fn contracts_compete_by_ecpm_only_on_the_levels_for_it() {
+        let enabled = Preferences { contract_ecpm_enabled: true, ..Preferences::default() };
+        assert!(uses_ecpm(-2, &Preferences::default()));
+        assert!(!uses_ecpm(*ECPM_LEVELS.start(), &Preferences::default()));
+        assert!(uses_ecpm(*ECPM_LEVELS.start(), &enabled));
+        let other = (1..=10).find(|level| !ECPM_LEVELS.contains(level)).unwrap();
+        assert!(!uses_ecpm(other, &enabled));
+    }
+
+    #[test]
+    fn a_campaign_that_reached_its_targets_says_so() {
+        use InactiveReason::*;
+        let now = at("2026-06-15T12:00:00Z");
+        let reached = campaign(|row| {
+            row.status = CampaignStatus::Expired;
+            row.target_impressions = Some(100);
+            row.target_clicks = Some(10);
+            row.target_conversions = Some(1);
+        });
+        let delivered = Totals { impressions: 100, clicks: 10, conversions: 1 };
+        let reasons = inactive_reasons(&reached, delivered, false, now);
+        assert_eq!(reasons, [NoImpressions, NoClicks, NoConversions]);
+        assert!(inactive_reasons(&campaign(|_| {}), delivered, false, now).is_empty());
+    }
+
+    fn problems(json: serde_json::Value) -> Vec<String> {
+        let mut all = serde_json::json!({
+            "name": "x", "priority": 0, "weight": 3, "revenue_type": "cpm", "total_cap": 0,
+            "session_cap": 0, "block_seconds": 0, "show_capped_without_cookie": false,
+            "companion": false, "anonymous": false, "comments": "",
+        });
+        all.as_object_mut().unwrap().extend(json.as_object().unwrap().clone());
+        let form: CampaignForm = serde_json::from_value(all).unwrap();
+        let errors = match form.check() {
+            Err(Error::Invalid(errors)) => errors,
+            other => {
+                assert!(other.is_ok(), "{other:?}");
+                return Vec::new();
+            }
+        };
+        let mut names: Vec<_> =
+            errors.field_errors().into_keys().map(|name| name.into_owned()).collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn targets_and_prices_cannot_be_negative_or_absurd() {
+        use serde_json::json;
+        let negative = json!({
+            "target_impressions": -1, "target_clicks": -1, "target_conversions": -1,
+            "daily_target": { "action": "impressions", "count": -1 },
+        });
+        let expected =
+            ["daily_target", "target_clicks", "target_conversions", "target_impressions"];
+        assert_eq!(problems(negative), expected);
+        for revenue in ["-0.01", "100000000", "1.00001"] {
+            assert_eq!(problems(json!({ "revenue": revenue })), ["revenue"], "{revenue}");
+        }
+        assert!(problems(json!({ "revenue": "99999999.9999", "target_clicks": 0 })).is_empty());
+    }
+
+    #[test]
+    fn campaigns_paid_by_click_book_clicks_but_no_conversions() {
+        let row = form(serde_json::json!({
+            "revenue_type": "cpc", "target_impressions": 1000, "target_clicks": 10,
+            "target_conversions": 1,
+        }));
+        let booked = (row.target_impressions, row.target_clicks, row.target_conversions);
+        assert_eq!(booked, (Set(Some(1000)), Set(Some(10)), Set(None)));
+    }
+
+    #[test]
     fn days_are_those_of_the_account() {
         let day = NaiveDate::from_ymd_opt(2026, 3, 29).unwrap();
         let stockholm = Tz::Europe__Stockholm;

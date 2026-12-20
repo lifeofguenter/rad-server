@@ -23,7 +23,7 @@ const RULE: &str = "=======================================================";
 pub struct Notifier<'a> {
     db: &'a DatabaseConnection,
     mailer: &'a Mailer,
-    config: &'a settings::Email,
+    config: settings::Email,
     preferences: AllPreferences,
 }
 
@@ -41,7 +41,7 @@ impl<'a> Notifier<'a> {
         settings: &'a Settings,
     ) -> Result<Self, DbErr> {
         let preferences = AllPreferences::load(db).await?;
-        Ok(Self { db, mailer, config: &settings.email, preferences })
+        Ok(Self { db, mailer, config: mailer.fixed(&settings.email), preferences })
     }
 
     fn is_off(&self) -> bool {
@@ -181,7 +181,7 @@ impl<'a> Notifier<'a> {
                     ),
                     to: person,
                 };
-                self.mailer.send(self.db, self.config, &email).await;
+                self.mailer.send(self.db, &self.config, &email).await;
             }
             if reasons.is_some() {
                 let preferences = self.preferences.of(subject.advertiser.account_id);
@@ -312,7 +312,7 @@ impl<'a> Notifier<'a> {
                                 self.regards(manager),
                             ),
                         };
-                        self.mailer.send(self.db, self.config, &email).await;
+                        self.mailer.send(self.db, &self.config, &email).await;
                     }
                 }
             }
@@ -401,7 +401,7 @@ impl<'a> Notifier<'a> {
                 ),
                 to: person,
             };
-            is_sent |= self.mailer.send(self.db, self.config, &email).await;
+            is_sent |= self.mailer.send(self.db, &self.config, &email).await;
         }
         // A report about one campaign says nothing about the others.
         if is_sent && only.is_none() {

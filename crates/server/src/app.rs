@@ -76,7 +76,8 @@ impl App {
             vault: Vault::new(options.secret.as_bytes()),
             passkeys: Passkeys::at(options.admin_address()),
             has_administrator: AtomicBool::new(false),
-            mailer: Mailer::new(options.smtp_url.as_deref(), options.admin_address())?,
+            mailer: Mailer::new(options.smtp_url.as_deref(), options.admin_address())?
+                .with_sender(options.smtp_from.clone()),
             options,
             db,
             redis,

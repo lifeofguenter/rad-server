@@ -30,6 +30,8 @@ indexmap = "2.15.0"
 infer = "0.22.0"
 ipnet = "2.12.3"
 lettre = { version = "0.11.26", default-features = false, features = ["builder", "smtp-transport", "tokio1-rustls", "ring", "webpki-roots", "hostname"] }
+linkify = "0.12.0"
+maud = "0.28.0"
 maxminddb = "0.34.0"
 mime_guess = "2.0.5"
 minifier = "0.5.0"

@@ -289,3 +289,22 @@ impl Settings {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A database that is never reached: every query fails.
+    async fn nowhere() -> sea_orm::DatabaseConnection {
+        let mut options = sea_orm::ConnectOptions::new("postgres://nobody@127.0.0.1:1/none");
+        options.connect_lazy(true).acquire_timeout(std::time::Duration::from_millis(100));
+        sea_orm::Database::connect(options).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn saving_none_of_the_groups_needs_no_database() {
+        let nowhere = nowhere().await;
+        Settings::default().save_groups(&nowhere, |_| false).await.unwrap();
+        assert!(Settings::default().save(&nowhere).await.is_err(), "the others do");
+    }
+}

@@ -434,6 +434,58 @@ mod tests {
     }
 
     #[test]
+    fn a_pool_with_any_kind_of_ad_is_not_empty() {
+        for priority in [-1, 0, -2, 1, 10] {
+            let mut pool = Pool::default();
+            assert!(pool.insert(priority, ad(1, 1)));
+            assert!(!pool.is_empty(), "{priority}");
+            assert_eq!(pool.iter().count(), 1);
+        }
+    }
+
+    #[test]
+    fn a_zone_filled_by_higher_levels_leaves_nothing_to_lower_ones() {
+        // Levels 10 and 9 book the whole zone, up to less than the rounding error of 1, but
+        // neither is drawn. Level 8 gets nothing, as if the zone was full.
+        let first = 1.0 - 2f64.powi(-26);
+        let second = 2f64.powi(-26) * (1.0 - 2e-9);
+        assert_eq!(first + second, 1.0);
+        let mut pool = Pool::default();
+        pool.insert(10, contract_ad(1, first));
+        pool.insert(9, contract_ad(2, second));
+        pool.insert(8, contract_ad(3, 0.5));
+        pool.insert(0, ad(4, 4));
+        let won = select(&pool, &SelectConfig::default(), false, |_| true, &mut || 1.0 - 1e-10);
+        assert_eq!(won.unwrap().ad_id, 4);
+        let chances: HashMap<i64, f64> = probabilities(&pool, &SelectConfig::default())
+            .into_iter()
+            .map(|(ad, chance)| (ad.ad_id, chance))
+            .collect();
+        assert_eq!(chances[&3], 0.0);
+    }
+
+    #[test]
+    fn ecpm_remnant_without_any_ecpm_goes_by_weight() {
+        let mut pool = Pool::default();
+        pool.insert(-2, Odds { weight: 1, ..ad(1, 1) });
+        pool.insert(-2, Odds { weight: 3, ..ad(2, 1) });
+        let always = SelectConfig { ecpm_selection_rate: 1.0, ..Default::default() };
+        let chances: Vec<(i64, f64)> =
+            probabilities(&pool, &always).into_iter().map(|(ad, p)| (ad.ad_id, p)).collect();
+        assert_eq!(chances, [(1, 0.25), (2, 0.75)]);
+        assert_eq!(select(&pool, &always, false, |_| true, &mut || 0.3).unwrap().ad_id, 2);
+    }
+
+    #[test]
+    fn ads_without_a_chance_are_passed_over() {
+        let mut pool = Pool::default();
+        pool.insert(0, Odds { weight: 0, ..ad(1, 1) });
+        pool.insert(0, ad(2, 2));
+        let won = select(&pool, &SelectConfig::default(), false, |_| true, &mut || 0.0);
+        assert_eq!(won.unwrap().ad_id, 2);
+    }
+
+    #[test]
     fn remnant_follows_campaign_then_banner_weights() {
         let mut pool = Pool::default();
         pool.insert(0, Odds { weight: 1, campaign_weight: 3, ..ad(1, 1) });

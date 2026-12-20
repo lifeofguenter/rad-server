@@ -2,15 +2,15 @@
 
 mod common;
 
-use common::{Client, PASSWORD, World, app_code, browser, run};
+use common::{Client, PASSWORD, World, app_code, browser, eventually, run};
 use redis::AsyncCommands;
 use reoxide_entity::audit_log;
 use reoxide_entity::enums::{AccountKind, AuditAction, Permission};
 use reoxide_entity::{account, advertiser as advertisers, user, website, zone};
 use reoxide_server::admin::passwords;
 use sea_orm::{
-    ActiveModelTrait, ActiveValue::Set, EntityTrait, IntoActiveModel, PaginatorTrait, QueryOrder,
-    SqlErr,
+    ActiveModelTrait, ActiveValue::Set, ColumnTrait, EntityTrait, IntoActiveModel, PaginatorTrait,
+    QueryFilter, QueryOrder, SqlErr,
 };
 use serde_json::json;
 
@@ -837,5 +837,333 @@ fn competing_by_ecpm_needs_a_price() {
         let log = client.get("/audit").await.ok().to_string();
         assert!(log.contains("\"to\":\"inactive\""), "{log}");
         server.stop(&world).await;
+    });
+}
+
+#[test]
+fn users_choose_among_their_own_accounts_and_name_themselves() {
+    run(async |world: World| {
+        let (first, second) = (world.agency().await, world.agency().await);
+        world.agency().await;
+        let anna = world.user(first.manager.account_id, "anna", &[]).await;
+        world.link_user(anna, second.manager.account_id, &[]).await;
+        let server = world.serve().await;
+        let client = Client::login(&server, "anna").await;
+        let accounts = client.get("/session/accounts").await.ok();
+        let mut ids: Vec<i64> =
+            accounts.as_array().unwrap().iter().map(|row| row["id"].as_i64().unwrap()).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, [first.manager.account_id, second.manager.account_id]);
+        assert_eq!(client.get("/session/accounts?query=nothing").await.ok(), json!([]));
+
+        client.put("/me/name", json!({ "name": "  Anna Svensson " })).await.ok();
+        assert_eq!(client.get("/session").await.ok()["user"]["name"], "Anna Svensson");
+        let problem = client.put("/me/name", json!({ "name": "" })).await.fails(422);
+        assert_eq!(problem["fields"], json!({ "name": "Required" }));
+
+        // Who lost the account they worked in last starts in another one.
+        let switch = json!({ "account_id": second.manager.account_id });
+        client.put("/session/account", switch).await.ok();
+        use reoxide_entity::account_user;
+        let link = account_user::Entity::delete_many()
+            .filter(account_user::Column::UserId.eq(anna))
+            .filter(account_user::Column::AccountId.eq(second.manager.account_id));
+        assert_eq!(link.exec(&world.db).await.unwrap().rows_affected, 1);
+        let again = Client::login(&server, "anna").await;
+        assert_eq!(again.get("/session").await.ok()["account"]["id"], first.manager.account_id);
+
+        let row = user::Entity::find_by_id(anna).one(&world.db).await.unwrap().unwrap();
+        let mut row = row.into_active_model();
+        row.active = Set(false);
+        row.update(&world.db).await.unwrap();
+        again.get("/session").await.fails(401);
+        server.stop(&world).await;
+    });
+}
+
+#[test]
+fn users_who_are_turned_off_cannot_finish_a_login_or_set_a_password() {
+    run(async |world: World| {
+        let admin = world.account(AccountKind::Admin, "Administrator").await;
+        world.user(admin, "root", &[]).await;
+        let agency = world.agency().await;
+        let account = agency.manager.account_id;
+        let anna = world.user(account, "anna", &[]).await;
+        let server = world.serve().await;
+        let root = Client::login(&server, "root").await;
+        let path = format!("/accounts/{account}/users/{anna}/password-links");
+        let link = root.post(&path, json!({})).await.ok()["password_link"].clone();
+        let link =
+            format!("/password-links/{}", link.as_str().unwrap().rsplit('/').next().unwrap());
+        let somebody = Client::new(&server);
+        let long = json!({ "password": "x".repeat(1025) });
+        let problem = somebody.put(&link, long).await.fails(422);
+        assert_eq!(problem["fields"], json!({ "password": "Too long" }));
+        let half = Client::new(&server);
+        half.post("/session", common::password_of("anna")).await.ok();
+
+        let row = user::Entity::find_by_id(anna).one(&world.db).await.unwrap().unwrap();
+        let mut row = row.into_active_model();
+        row.active = Set(false);
+        row.update(&world.db).await.unwrap();
+        somebody.put(&link, json!({ "password": "my new password" })).await.fails(403);
+        half.post("/session/new-factor/app", json!({})).await.fails(401);
+        server.stop(&world).await;
+    });
+}
+
+#[test]
+fn too_many_passkey_logins_from_one_network_are_refused() {
+    run(async |world: World| {
+        let server = world.serve().await;
+        let client = Client::new(&server);
+        world.redis.clone().set::<_, _, ()>("login:passkey:127.0.0.1", 300).await.unwrap();
+        client.post("/session/passkey", json!({})).await.fails(429);
+        server.stop(&world).await;
+    });
+}
+
+#[test]
+fn forgotten_passwords_without_mail_are_logged() {
+    run(async |world: World| {
+        let agency = world.agency().await;
+        world.user(agency.manager.account_id, "forgetful", &[]).await;
+        let server = world.serve().await;
+        let client = Client::new(&server);
+        let request = json!({ "email": "FORGETFUL@example.com" });
+        client.post("/password-links", request).await.ok();
+        let message = "no email could be sent to reset a password";
+        eventually(async || common::LOG.lock().contains(message).then_some(())).await;
+        server.stop(&world).await;
+    });
+}
+
+/// A server whose emails a stub accepts, at the returned address.
+async fn serve_with_mail(world: &World) -> (String, reoxide_server::mail::Mailer) {
+    let mut settings = reoxide_server::settings::Settings::default();
+    settings.email.from_address = "ads@server.example".into();
+    settings.save(&world.db).await.unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let options = world.options(&url).await;
+    let (mut app, _writer) = reoxide_server::app::App::start(options).await.unwrap();
+    let mailer = reoxide_server::mail::Mailer::stub(&url);
+    std::sync::Arc::get_mut(&mut app).unwrap().mailer = mailer.clone();
+    let router = reoxide_server::http::router(app);
+    let service = router.into_make_service_with_connect_info::<std::net::SocketAddr>();
+    tokio::spawn(async move { axum::serve(listener, service).await });
+    (url, mailer)
+}
+
+/// Logs in on a server that the tests did not start, the first time for the user.
+async fn first_login_at(url: &str, username: &str) -> reqwest::Client {
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert("x-requested-with", "test".parse().unwrap());
+    let http = reqwest::Client::builder().cookie_store(true).default_headers(headers);
+    let http = http.build().unwrap();
+    let api = format!("{url}/api/session");
+    let send = async |request: reqwest::RequestBuilder| {
+        let response = request.send().await.unwrap();
+        assert_eq!(response.status().as_u16() / 100, 2, "{}", response.url());
+        response.json::<serde_json::Value>().await.unwrap_or_default()
+    };
+    send(http.post(&api).json(&common::password_of(username))).await;
+    let app = send(http.post(format!("{api}/new-factor/app")).json(&json!({}))).await;
+    let code = json!({ "code": app_code(app["key"].as_str().unwrap(), 0) });
+    send(http.put(format!("{api}/new-factor/app")).json(&code)).await;
+    send(http.post(format!("{api}/new-factor")).json(&json!({}))).await;
+    http
+}
+
+#[test]
+fn password_links_go_by_mail_when_mail_works() {
+    run(async |world: World| {
+        let admin = world.account(AccountKind::Admin, "Administrator").await;
+        world.user(admin, "root", &[]).await;
+        let agency = world.agency().await;
+        let account = agency.manager.account_id;
+        let anna = world.user(account, "anna", &[]).await;
+        let (url, mailer) = serve_with_mail(&world).await;
+        let root = first_login_at(&url, "root").await;
+        let path = format!("{url}/api/accounts/{account}/users/{anna}/password-links");
+        let sent = root.post(&path).json(&json!({})).send().await.unwrap();
+        assert_eq!(sent.status(), 200);
+        assert_eq!(
+            sent.json::<serde_json::Value>().await.unwrap(),
+            json!({ "password_link": null })
+        );
+        let mails = mailer.sent().await;
+        assert_eq!(mails.len(), 1);
+        assert_eq!(mails[0].0, ["anna@example.com"]);
+        assert!(mails[0].1.contains("Somebody has asked to reset your"), "{}", mails[0].1);
+
+        let forgotten = reqwest::Client::new().post(format!("{url}/api/password-links"));
+        let forgotten = forgotten.header("x-requested-with", "test");
+        let answer = forgotten.json(&json!({ "email": "anna@example.com" })).send().await;
+        assert_eq!(answer.unwrap().status(), 204);
+        let mails = eventually(async || {
+            let mails = mailer.sent().await;
+            (mails.len() == 2).then_some(mails)
+        })
+        .await;
+        assert_eq!(mails[1].0, ["anna@example.com"]);
+    });
+}
+
+#[test]
+fn administrators_log_out_and_cannot_switch_to_accounts_that_do_not_exist() {
+    run(async |world: World| {
+        let admin = world.account(AccountKind::Admin, "Administrator").await;
+        world.user(admin, "root", &[]).await;
+        let server = world.serve().await;
+        let root = Client::login(&server, "root").await;
+        root.put("/session/account", json!({ "account_id": 0 })).await.fails(404);
+        assert_eq!(root.delete("/session").await.ok(), json!({ "url": null }));
+        server.stop(&world).await;
+    });
+}
+
+#[test]
+fn advertisers_and_websites_change_their_own_preferences() {
+    run(async |world: World| {
+        let agency = world.agency().await;
+        world.user(agency.advertiser.account_id, "buyer", &[]).await;
+        world.user(agency.website.account_id, "paper", &[]).await;
+        let server = world.serve().await;
+        for name in ["buyer", "paper"] {
+            let client = Client::login(&server, name).await;
+            let shown = client.put("/preferences", json!({ "hide_inactive": true })).await.ok();
+            assert_eq!(shown["values"]["hide_inactive"], true, "{name}");
+        }
+        let log = audit_log::Entity::find().order_by_asc(audit_log::Column::Id);
+        let log = log.all(&world.db).await.unwrap();
+        let owners: Vec<_> = log
+            .iter()
+            .map(|row| (row.context.as_str(), row.advertiser_account_id, row.website_account_id))
+            .collect();
+        let (buyer, paper) = (agency.advertiser.account_id, agency.website.account_id);
+        assert_eq!(
+            owners,
+            [("preferences", Some(buyer), None), ("preferences", None, Some(paper))]
+        );
+        server.stop(&world).await;
+    });
+}
+
+#[test]
+fn users_are_added_to_an_account_once() {
+    run(async |world: World| {
+        let admin = world.account(AccountKind::Admin, "Administrator").await;
+        world.user(admin, "root", &[]).await;
+        let agency = world.agency().await;
+        let other = world.agency().await;
+        let account = agency.manager.account_id;
+        let anna = world.user(account, "anna", &[Permission::SuperAccount]).await;
+        let server = world.serve().await;
+        let root = Client::login(&server, "root").await;
+        let add = async |client: &Client, account: i64, username: &str| {
+            let path = format!("/accounts/{account}/users");
+            client.post(&path, json!({ "username": username, "permissions": [] })).await
+        };
+        let problem = add(&root, agency.manager.account_id, "ANNA").await.fails(422);
+        assert_eq!(problem["fields"], json!({ "username": "This user already has access" }));
+        let third = world.agency().await;
+        let added = add(&root, third.manager.account_id, "anna").await.ok();
+        assert_eq!(added, json!({ "id": anna, "is_new": false, "password_link": null }));
+
+        let client = Client::login(&server, "anna").await;
+        let theirs = other.manager.account_id;
+        client.get(&format!("/accounts/{theirs}/users")).await.fails(404);
+        let path = format!("/accounts/{}/users", agency.manager.account_id);
+        let new = json!({ "username": "newbie", "name": "Newbie", "email": "newbie@example.com" });
+        let added = client.post(&path, new).await.ok();
+        assert_eq!(added["is_new"], true);
+        assert!(added["password_link"].as_str().unwrap().contains("/password/"), "{added}");
+        // Without mail, only administrators get links for users that may be elsewhere too.
+        let newbie = added["id"].as_i64().unwrap();
+        let link = format!("{path}/{newbie}/password-links");
+        let problem = client.post(&link, json!({})).await.fails(409);
+        assert_eq!(problem["message"], "The email could not be sent");
+        server.stop(&world).await;
+    });
+}
+
+#[test]
+fn the_first_administrator_gives_a_manager_without_an_address_theirs() {
+    run(async |world: World| {
+        use reoxide_server::admin::accounts::{Administrator, add_administrator};
+        let agency = world.agency().await;
+        let hash = passwords::hash(PASSWORD).await.unwrap();
+        let first =
+            Administrator { username: "root", email: "root@example.com", password_hash: hash };
+        let (user, _) = add_administrator(&world.db, first).await.unwrap();
+        assert_eq!(user.default_account_id, Some(agency.manager.account_id));
+        let manager = reoxide_entity::manager::Entity::find_by_id(agency.manager.id);
+        let manager = manager.one(&world.db).await.unwrap().unwrap();
+        assert_eq!(manager.email, "root@example.com");
+    });
+}
+
+#[test]
+fn the_first_setup_says_which_service_does_not_answer() {
+    run(async |world: World| {
+        // Takes connections and never says a word.
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = silent.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut open = Vec::new();
+            while let Ok((connection, _)) = silent.accept().await {
+                open.push(connection);
+            }
+        });
+        let bucket = world.bucket().await;
+        let server = world.serve_with(|options| {
+            bucket.use_it(options);
+            options.storage.s3_endpoint = Some(format!("http://{address}"));
+        });
+        let server = server.await;
+        let link = format!("{}/setup/", server.url);
+        let code: String = {
+            let log = common::LOG.lock();
+            let (_, rest) = log.split_once(&link).unwrap();
+            rest.chars().take_while(char::is_ascii_hexdigit).collect()
+        };
+        let check = Client::new(&server).get(&format!("/setup/{code}")).await.ok();
+        let problems = (&check["postgres"], &check["redis"], &check["storage"]);
+        assert_eq!(problems, (&json!(null), &json!(null), &json!("No answer")));
+        server.stop(&world).await;
+    });
+}
+
+#[test]
+fn the_first_administrator_leaves_the_address_of_a_manager_that_has_one() {
+    run(async |world: World| {
+        use reoxide_server::admin::accounts::{Administrator, add_administrator};
+        let agency = world.agency().await;
+        let mut manager = agency.manager.clone().into_active_model();
+        manager.email = Set("boss@example.com".into());
+        manager.update(&world.db).await.unwrap();
+        let hash = passwords::hash(PASSWORD).await.unwrap();
+        let first =
+            Administrator { username: "root", email: "root@example.com", password_hash: hash };
+        add_administrator(&world.db, first).await.unwrap();
+        let manager = reoxide_entity::manager::Entity::find_by_id(agency.manager.id);
+        let manager = manager.one(&world.db).await.unwrap().unwrap();
+        assert_eq!(manager.email, "boss@example.com");
+    });
+}
+
+#[test]
+fn what_has_gone_meanwhile_is_not_found() {
+    run(async |world: World| {
+        use reoxide_server::admin::error::Error;
+        // As it happens if somebody deletes a zone while another links it.
+        let row = reoxide_entity::campaign_zone::ActiveModel {
+            campaign_id: Set(i64::MAX),
+            zone_id: Set(i64::MAX),
+        };
+        let error = row.insert(&world.db).await.unwrap_err();
+        let error = Error::from(error);
+        assert!(matches!(error, Error::NotFound), "{error:?}");
     });
 }

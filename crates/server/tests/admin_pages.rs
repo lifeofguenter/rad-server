@@ -67,3 +67,34 @@ fn the_interface_is_embedded() {
         server.stop(&world).await;
     });
 }
+
+#[test]
+fn files_with_a_version_in_their_name_are_kept_by_browsers() {
+    run(async |world: World| {
+        // The server can be built without the frontend.
+        let Some(page) = reoxide_webui::page() else { return };
+        let page = String::from_utf8_lossy(&page.content).into_owned();
+        let (_, rest) = page.split_once("/assets/").unwrap();
+        let name: String = rest.chars().take_while(|c| *c != '"').collect();
+        let server = world.serve().await;
+        let response = server.get(&browser(), &format!("/assets/{name}")).await;
+        assert_eq!(response.status(), 200, "{name}");
+        assert_eq!(response.headers()["cache-control"], "public, max-age=31536000, immutable");
+        server.stop(&world).await;
+    });
+}
+
+#[test]
+fn the_admin_answers_only_on_its_own_host() {
+    run(async |world: World| {
+        let server =
+            world.serve_with(|options| options.admin_url = Some("https://admin.example".into()));
+        let server = server.await;
+        for path in ["/", "/api/session"] {
+            let url = format!("{}{path}", server.url);
+            let response = browser().get(url).header("host", "ads.example").send().await.unwrap();
+            assert_eq!(response.status(), 404, "{path}");
+        }
+        server.stop(&world).await;
+    });
+}

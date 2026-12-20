@@ -105,4 +105,13 @@ mod tests {
         assert_eq!(Page::decode(""), Page::default());
         assert_eq!(Page::decode("x1.b.b-4.bé.c<script>.p1"), Page::decode("p1"));
     }
+
+    #[test]
+    fn companions_shown_before_stay_allowed() {
+        let ad = crate::model::test_ad(1, crate::model::Creative::Text);
+        let mut page = Page { companions: [30].into(), ..Page::default() };
+        page.shown(&ad, &[10, 20, 30], Block::default());
+        assert_eq!(page.companions, [10, 30].into());
+        assert_eq!(page.excluded_campaigns, [20].into());
+    }
 }

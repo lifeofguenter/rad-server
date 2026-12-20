@@ -283,6 +283,20 @@ mod tests {
     }
 
     #[test]
+    fn a_record_that_cannot_be_read_leaves_the_others() {
+        // MaxMind's test database, in which the connection type of 1.0.1.0/24 is a number
+        // instead of text: 0x48 starts a text of 8 bytes, 0xC4 a number of 4.
+        let mut content = std::fs::read(database("Connection-Type")).unwrap();
+        let at = content.windows(9).position(|bytes| bytes == b"\x48Cellular").unwrap();
+        content[at] = 0xC4;
+        let databases = GeoDatabases::open(&[database("City")], Some(("geoip-2".into(), content)));
+        let broken = look_up(&databases, "1.0.1.1");
+        assert_eq!((&*broken.connection_type, &*broken.country), ("", ""));
+        let boxford = look_up(&databases, "2.125.160.217");
+        assert_eq!((&*boxford.connection_type, &*boxford.country), ("Cable/DSL", "GB"));
+    }
+
+    #[test]
     fn replaced_files_are_noticed() {
         let path = std::env::temp_dir().join(format!("reoxide-{}.mmdb", uuid::Uuid::new_v4()));
         std::fs::copy(database("ISP"), &path).unwrap();

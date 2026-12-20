@@ -8,6 +8,7 @@ use axum::http::HeaderMap;
 use axum::http::header::HOST;
 use clap::{Args, ValueEnum, value_parser};
 use ipnet::IpNet;
+use lettre::message::Mailbox;
 
 use crate::storage::StorageOptions;
 
@@ -50,13 +51,25 @@ pub struct Options {
     #[arg(long, env = "GEOIP_DATABASES", value_delimiter = ',')]
     pub geoip_databases: Vec<PathBuf>,
 
-    /// Where the database of an account entered in the admin comes from.
+    /// An account at MaxMind for the free database of places. The admin cannot change it then.
+    #[arg(long, env = "MAXMIND_ACCOUNT_ID", requires = "maxmind_license_key", value_parser = filled)]
+    pub maxmind_account_id: Option<String>,
+
+    #[arg(long, env = "MAXMIND_LICENSE_KEY", hide_env_values = true, requires = "maxmind_account_id", value_parser = filled)]
+    pub maxmind_license_key: Option<String>,
+
+    /// Where the database of an account comes from.
     #[arg(long, env = "MAXMIND_URL", default_value = "https://download.maxmind.com", hide = true, value_parser = base_url)]
     pub maxmind_url: String,
 
     /// For example `smtps://user:password@mail.example.com`. Without it no email is sent.
     #[arg(long, env = "SMTP_URL", hide_env_values = true)]
     pub smtp_url: Option<String>,
+
+    /// Sender of all emails, such as `Ad Operations <ads@example.com>`. The admin cannot change it
+    /// then.
+    #[arg(long, env = "SMTP_FROM", value_parser = mailbox)]
+    pub smtp_from: Option<Mailbox>,
 
     /// Seconds until counts move from Redis to Postgres.
     #[arg(long, env = "STORE_INTERVAL", default_value_t = 60, value_parser = value_parser!(u64).range(1..))]
@@ -84,6 +97,21 @@ fn secret(value: &str) -> Result<String, String> {
         return Err("needs at least 32 characters".into());
     }
     Ok(value.to_owned())
+}
+
+fn filled(value: &str) -> Result<String, String> {
+    let value = value.trim();
+    if value.is_empty() {
+        return Err("must not be empty".into());
+    }
+    Ok(value.to_owned())
+}
+
+fn mailbox(value: &str) -> Result<Mailbox, String> {
+    value
+        .trim()
+        .parse()
+        .map_err(|_| "needs to be an address, such as `Name <name@example.com>`".into())
 }
 
 fn base_url(value: &str) -> Result<String, String> {
@@ -132,6 +160,11 @@ impl Options {
     pub fn is_secure(&self) -> bool {
         self.delivery_url.starts_with("https:")
     }
+
+    /// The account at MaxMind that the server was started with: its ID and license key.
+    pub fn maxmind_account(&self) -> Option<(&str, &str)> {
+        self.maxmind_account_id.as_deref().zip(self.maxmind_license_key.as_deref())
+    }
 }
 
 /// The host a request was sent to.
@@ -177,5 +210,60 @@ mod tests {
         assert_eq!(check(ads, admin, "https://ads.example/files"), Ok(()));
         is_refused(check(ads, None, "http://cdn.example"), "HTTPS");
         assert_eq!(check("http://ads.example", None, "http://cdn.example"), Ok(()));
+    }
+
+    fn parse(more: &[&str]) -> Result<Options, String> {
+        let secret = "x".repeat(32);
+        let mut arguments = vec!["test", "--database-url", "x", "--redis-url", "x"];
+        arguments.extend(["--s3-bucket", "x", "--secret", &secret]);
+        arguments.extend([
+            "--delivery-url",
+            "https://ads.example",
+            "--files-url",
+            "https://cdn.example",
+        ]);
+        arguments.extend(more);
+        Cli::try_parse_from(arguments).map(|cli| cli.options).map_err(|error| error.to_string())
+    }
+
+    #[test]
+    fn an_account_at_maxmind_needs_both_values() {
+        assert_eq!(parse(&[]).unwrap().maxmind_account(), None);
+        let both =
+            parse(&["--maxmind-account-id", " 42 ", "--maxmind-license-key", "key"]).unwrap();
+        assert_eq!(both.maxmind_account(), Some(("42", "key")));
+        assert!(parse(&["--maxmind-account-id", "42"]).unwrap_err().contains("license-key"));
+        assert!(parse(&["--maxmind-license-key", "key"]).unwrap_err().contains("account-id"));
+        let empty = parse(&["--maxmind-account-id", " ", "--maxmind-license-key", "key"]);
+        assert!(empty.unwrap_err().contains("must not be empty"));
+    }
+
+    #[test]
+    fn the_sender_is_an_address() {
+        let sender = parse(&["--smtp-from", "Ad Operations <ads@example.com>"]).unwrap().smtp_from;
+        let sender = sender.unwrap();
+        assert_eq!(
+            (sender.name.as_deref(), sender.email.to_string().as_str()),
+            (Some("Ad Operations"), "ads@example.com")
+        );
+        assert_eq!(
+            parse(&["--smtp-from", "ads@example.com"]).unwrap().smtp_from.unwrap().name,
+            None
+        );
+        assert!(parse(&["--smtp-from", "Ad Operations"]).unwrap_err().contains("such as"));
+    }
+
+    #[test]
+    fn short_secrets_and_odd_addresses_are_refused() {
+        assert_eq!(secret(&"x".repeat(31)), Err("needs at least 32 characters".to_owned()));
+        assert_eq!(secret(&"x".repeat(32)), Ok("x".repeat(32)));
+        let address = |value: &str| base_url(value);
+        assert_eq!(address("https://ads.example/path/"), Ok("https://ads.example/path".into()));
+        let scheme = "needs to start with http:// or https://";
+        assert_eq!(address("ftp://ads.example"), Err(scheme.into()));
+        let extra = "must not have a query or fragment";
+        assert_eq!(address("https://ads.example/?page=1"), Err(extra.into()));
+        assert_eq!(address("https://ads.example/#top"), Err(extra.into()));
+        assert_eq!(address("ads.example"), Err("relative URL without a base".into()));
     }
 }

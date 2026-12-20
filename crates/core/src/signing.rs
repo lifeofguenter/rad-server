@@ -156,12 +156,18 @@ mod tests {
     }
 
     #[test]
+    fn signers_do_not_show_their_secret() {
+        assert_eq!(format!("{:?}", Signer::new(b"secret")), "Signer");
+    }
+
+    #[test]
     fn clicks_lead_to_the_web_and_to_apps_but_run_nothing() {
+        let kind = |url: &str| (is_web_address(url), is_safe_destination(url));
         for url in ["http://example.com", "https://example.com/a?b=c#d"] {
-            assert!(is_web_address(url) && is_safe_destination(url), "{url}");
+            assert_eq!(kind(url), (true, true), "{url}");
         }
         for url in ["tel:+4612345678", "mailto:shop@example.com?subject=Hello", "myapp://offer/5"] {
-            assert!(!is_web_address(url) && is_safe_destination(url), "{url}");
+            assert_eq!(kind(url), (false, true), "{url}");
         }
         for url in [
             "",
@@ -179,7 +185,7 @@ mod tests {
             "https://example.com/\r\nSet-Cookie: a=b",
             "tel:1\r\nSet-Cookie: a=b",
         ] {
-            assert!(!is_web_address(url) && !is_safe_destination(url), "{url:?}");
+            assert_eq!(kind(url), (false, false), "{url:?}");
         }
     }
 }

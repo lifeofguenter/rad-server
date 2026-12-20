@@ -203,9 +203,26 @@ mod tests {
     }
 
     #[test]
+    fn addresses_columns_and_statuses_are_checked() {
+        let preferences = Preferences {
+            default_banner_image_url: "not a url".into(),
+            default_banner_destination_url: "https://example.com/".into(),
+            statistics_columns: Vec::new(),
+            tracker_default_status: reoxide_entity::enums::ConversionStatus::Duplicate,
+            ..Preferences::default()
+        };
+        let errors = check(&preferences).unwrap_err();
+        let mut names: Vec<_> = errors.field_errors().into_keys().collect();
+        names.sort_unstable();
+        let expected = ["default_banner_image_url", "statistics_columns", "tracker_default_status"];
+        assert_eq!(names, expected);
+    }
+
+    #[test]
     fn accounts_only_change_what_concerns_them() {
         use AccountKind::*;
-        assert!(is_editable("timezone", Manager) && !is_editable("timezone", Advertiser));
+        assert!(is_editable("timezone", Manager));
+        assert!(!is_editable("timezone", Advertiser));
         assert!(is_editable("warn_email_advertiser", Advertiser));
         assert!(!is_editable("warn_email_manager_day_limit", Advertiser));
         assert!(!is_editable("warn_email_admin", Manager));

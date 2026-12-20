@@ -431,6 +431,42 @@ mod tests {
     }
 
     #[test]
+    fn a_chain_to_a_deleted_zone_leaves_the_requested_zone_responsible() {
+        let fallback = FallbackImage { image_url: "i".into(), click_url: "c".into() };
+        let first = Zone { chain: Some(9), fallback: Some(fallback.clone()), ..zone(5, vec![]) };
+        let choice = Given::default().choose(&catalog(vec![first]), "zone:5");
+        assert!(choice.ad.is_none());
+        assert_eq!(choice.blank_zone, Some(5));
+        assert_eq!(choice.fallback, Some(Fallback::Image(fallback)));
+    }
+
+    #[test]
+    fn direct_requests_can_be_limited_to_one_campaign() {
+        let direct = vec![(0, candidate(test_ad(1, image()))), (0, candidate(test_ad(2, image())))];
+        let catalog = Catalog { direct, ..Catalog::default() };
+        let given = Given::default();
+        let in_campaign = |campaign_id| {
+            let visit = Visit {
+                now: DateTime::from_timestamp(NOW, 0).unwrap(),
+                viewer: given.viewer,
+                seen_ads: &given.seen_ads,
+                seen_campaigns: &given.seen_campaigns,
+                seen_zones: &given.seen_zones,
+                facts: &&given.facts,
+                secure: false,
+                wanted: Wanted::Page,
+                campaign_id,
+            };
+            let parts = parse("468x60");
+            let choice = choose(&catalog, &given.config, &parts, &visit, &given.page, &mut || 0.0);
+            choice.ad.map(|chosen| chosen.ad.id)
+        };
+        assert_eq!(in_campaign(None), Some(1));
+        assert_eq!(in_campaign(Some(20)), Some(2));
+        assert_eq!(in_campaign(Some(30)), None);
+    }
+
+    #[test]
     fn a_capped_zone_passes_on_to_its_chain_without_its_code() {
         let capped = Zone {
             cap: ONCE,
@@ -509,6 +545,19 @@ mod tests {
         assert_eq!(Given::default().ad(&zones, "zone:5"), Some(1));
         assert_eq!(Given { secure: true, ..Given::default() }.ad(&zones, "zone:5"), None);
         assert_eq!(Given { wanted: Wanted::Image, ..Given::default() }.ad(&zones, "zone:5"), None);
+
+        let video = Creative::Video {
+            video: Box::default(),
+            video_file: String::new(),
+            file: String::new(),
+            html: String::new(),
+        };
+        let zones = catalog(vec![zone(5, vec![test_ad(2, video), test_ad(1, image())])]);
+        assert_eq!(
+            Given { wanted: Wanted::Video, ..Given::default() }.ad(&zones, "zone:5"),
+            Some(2)
+        );
+        assert_eq!(Given::default().ad(&zones, "zone:5"), Some(1), "pages show no videos");
     }
 
     #[test]

@@ -260,3 +260,66 @@ impl AllPreferences {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn statistics_columns_have_labels_and_know_what_they_need() {
+        use StatisticsColumn::*;
+        let all = [
+            Requests,
+            Impressions,
+            Clicks,
+            Ctr,
+            Conversions,
+            PendingConversions,
+            ImpressionSr,
+            ClickSr,
+            Revenue,
+            BasketValue,
+            Items,
+            Ecpm,
+            Ecpc,
+            Ecps,
+        ];
+        assert_eq!(
+            all.map(StatisticsColumn::label),
+            [
+                "Requests",
+                "Impressions",
+                "Clicks",
+                "CTR",
+                "Conversions",
+                "Pending conversions",
+                "Impression SR",
+                "Click SR",
+                "Revenue",
+                "Basket value",
+                "Number of items",
+                "eCPM",
+                "eCPC",
+                "eCPS",
+            ]
+        );
+        let with_conversions: Vec<_> = all.into_iter().filter(|c| c.needs_conversions()).collect();
+        assert_eq!(
+            with_conversions,
+            [Conversions, PendingConversions, ImpressionSr, ClickSr, BasketValue, Items, Ecps]
+        );
+    }
+
+    #[test]
+    fn a_value_that_no_longer_fits_costs_only_itself() {
+        let own = Map::from_iter([
+            ("timezone".to_owned(), json!("Mars/Base")),
+            ("week_start_day".to_owned(), json!(0)),
+        ]);
+        let all = AllPreferences { own: HashMap::from([(7, own)]), ..AllPreferences::default() };
+        let preferences = all.of(7);
+        assert_eq!((preferences.timezone, preferences.week_start_day), (Tz::UTC, 0));
+    }
+}

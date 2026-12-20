@@ -44,6 +44,15 @@ const LOCK: i64 = 7_265_110;
 pub async fn schedule(app: Arc<App>, stop: CancellationToken) {
     // What the next run does not have to wait for.
     let later = TaskTracker::new();
+    if app.options.maxmind_account().is_some() {
+        // An account the server was started with is tried at once, not after the next interval.
+        let starter = app.clone();
+        later.spawn(async move {
+            if let Err(error) = maxmind::update_if_due(&starter, Utc::now()).await {
+                tracing::error!(error = format!("{error:#}"), "there is no GeoIP database yet");
+            }
+        });
+    }
     while stop.run_until_cancelled(tokio::time::sleep(CHECK_INTERVAL)).await.is_some() {
         let now = Utc::now();
         let result = match run_if_due(&app, now).await {

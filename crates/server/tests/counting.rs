@@ -13,7 +13,7 @@ use reoxide_entity::{
     video_stat,
 };
 use reoxide_server::counter::{self, Conversion, Counter, Event, Key, Tracked, Values};
-use sea_orm::{ActiveModelTrait, ActiveValue::Set, EntityTrait, PaginatorTrait};
+use sea_orm::{ActiveModelTrait, ActiveValue::Set, EntityTrait, IntoActiveModel, PaginatorTrait};
 use testcontainers_modules::redis::Redis;
 use testcontainers_modules::testcontainers::runners::AsyncRunner;
 use testcontainers_modules::testcontainers::{ContainerAsync, ImageExt};
@@ -310,5 +310,147 @@ fn conversions_are_stored_with_their_values() {
         let values = conversion_value::Entity::find().all(&world.db).await.unwrap();
         assert_eq!(values.len(), 1);
         assert_eq!(values[0].value, "12.50");
+    });
+}
+
+/// Postgres stores no time before 4713 BC, so it refuses events of such an interval.
+fn ancient(event: Event) -> Key {
+    Key { interval_start: -400_000_000_000, ..key(event, 1) }
+}
+
+#[test]
+fn a_batch_that_postgres_refuses_waits_while_the_others_are_stored() {
+    run(async |world| {
+        let (counter, task) = Counter::start(world.redis.clone(), world.db.clone());
+        let mut redis = world.redis.clone();
+        // Not from this version of the server.
+        let _: i64 = redis.hincr("{reoxide}:counts", "x:1:9:i", 1).await.unwrap();
+        counter.count([key(Event::Impression, 1)]).await;
+        counter::drain(&mut redis, &world.db).await.unwrap();
+        assert_eq!(stats(&world).await, [(1, 0, 1, 0)]);
+
+        counter.count([ancient(Event::Impression)]).await;
+        counter::drain(&mut redis, &world.db).await.unwrap();
+        counter.count([key(Event::Click, 1)]).await;
+        counter::drain(&mut redis, &world.db).await.unwrap();
+        assert_eq!(stats(&world).await, [(1, 0, 1, 1)]);
+        let waiting: Vec<String> = redis.smembers("{reoxide}:batches").await.unwrap();
+        assert_eq!(waiting.len(), 1, "kept for whoever looks into it");
+        counter.close();
+        task.await.unwrap();
+    });
+}
+
+#[test]
+fn events_wait_in_redis_while_postgres_cannot_be_reached() {
+    run(async |world| {
+        let (counter, task) = Counter::start(world.redis.clone(), world.db.clone());
+        let mut redis = world.redis.clone();
+        counter.count([key(Event::Impression, 1)]).await;
+        let unreachable = sea_orm::DatabaseConnection::default();
+        assert!(counter::drain(&mut redis, &unreachable).await.is_err());
+        assert_eq!(stats(&world).await, []);
+        counter::drain(&mut redis, &world.db).await.unwrap();
+        assert_eq!(stats(&world).await, [(1, 0, 1, 0)]);
+        counter.close();
+        task.await.unwrap();
+    });
+}
+
+#[test]
+fn what_postgres_refuses_once_redis_is_gone_is_reported() {
+    run(async |world| {
+        let agency = world.agency().await;
+        let tracker = tracker::ActiveModel {
+            advertiser_id: Set(agency.advertiser.id),
+            name: Set("Sale".into()),
+            status: Set(ConversionStatus::Approved),
+            kind: Set(TrackerKind::Sale),
+            variable_method: Set(VariableMethod::Default),
+            ..Default::default()
+        };
+        let tracker = tracker.insert(&world.db).await.unwrap();
+        // Postgres takes no zero bytes in text.
+        let conversion = Conversion {
+            key: Uuid::now_v7(),
+            tracker_id: tracker.id,
+            ad_id: 1,
+            zone_id: 9,
+            at: Utc::now(),
+            action: ConversionAction::Click,
+            action_at: Utc::now(),
+            window_seconds: 60,
+            status: ConversionStatus::Approved,
+            ip: "192.0.2.\u{0}".into(),
+            visitor: Default::default(),
+        };
+        let (container, redis) = fragile_redis().await;
+        container.stop().await.unwrap();
+        // Two servers that stop, one after the other.
+        let (counter, task) = Counter::start(redis.clone(), world.db.clone());
+        counter.track([Tracked::Conversion(conversion)]).await;
+        counter.close();
+        task.await.unwrap();
+        let (counter, task) = Counter::start(redis, world.db.clone());
+        counter.count([ancient(Event::Click)]).await;
+        counter.close();
+        task.await.unwrap();
+
+        assert_eq!(stats(&world).await, []);
+        assert_eq!(conversion::Entity::find().count(&world.db).await.unwrap(), 0);
+        let log = common::LOG.lock().clone();
+        assert!(log.contains("conversions lost"), "{log}");
+        assert!(log.contains("events lost"), "{log}");
+    });
+}
+
+#[test]
+fn values_that_arrive_after_their_conversion_was_judged_are_dropped() {
+    run(async |world| {
+        let agency = world.agency().await;
+        let tracker = tracker::ActiveModel {
+            advertiser_id: Set(agency.advertiser.id),
+            name: Set("Sale".into()),
+            status: Set(ConversionStatus::Approved),
+            kind: Set(TrackerKind::Sale),
+            variable_method: Set(VariableMethod::Default),
+            ..Default::default()
+        };
+        let tracker = tracker.insert(&world.db).await.unwrap();
+        let variable = tracker_variable::ActiveModel {
+            tracker_id: Set(tracker.id),
+            name: Set("basket".into()),
+            data_type: Set(VariableType::Numeric),
+            ..Default::default()
+        };
+        let variable = variable.insert(&world.db).await.unwrap();
+        let conversion = Conversion {
+            key: Uuid::now_v7(),
+            tracker_id: tracker.id,
+            ad_id: 5,
+            zone_id: 9,
+            at: Utc::now(),
+            action: ConversionAction::Click,
+            action_at: Utc::now(),
+            window_seconds: 60,
+            status: ConversionStatus::Approved,
+            ip: String::new(),
+            visitor: Default::default(),
+        };
+        let (counter, task) = Counter::start(world.redis.clone(), world.db.clone());
+        let mut redis = world.redis.clone();
+        counter.track([Tracked::Conversion(conversion.clone())]).await;
+        counter::drain(&mut redis, &world.db).await.unwrap();
+        let stored = conversion::Entity::find().one(&world.db).await.unwrap().unwrap();
+        let mut judged = stored.into_active_model();
+        judged.processed = Set(true);
+        judged.update(&world.db).await.unwrap();
+
+        let values = Values { conversion: conversion.key, values: vec![(variable.id, "7".into())] };
+        counter.track([Tracked::Values(values)]).await;
+        counter::drain(&mut redis, &world.db).await.unwrap();
+        assert_eq!(conversion_value::Entity::find().count(&world.db).await.unwrap(), 0);
+        counter.close();
+        task.await.unwrap();
     });
 }

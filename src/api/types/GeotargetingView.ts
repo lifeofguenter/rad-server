@@ -9,4 +9,8 @@ has_license_key: boolean, checked_at: string | null,
 /**
  * Why there was no newer database the last time.
  */
-problem: string, };
+problem: string, 
+/**
+ * Whether the server was started with the account, which cannot be changed here then.
+ */
+is_fixed: boolean, };

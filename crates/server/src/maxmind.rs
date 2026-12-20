@@ -133,10 +133,21 @@ pub fn license_key(app: &App, maxmind: &MaxMind) -> Option<String> {
 /// Looks for a newer database once a day. What is there stays in use if that fails.
 pub async fn update_if_due(app: &App, now: DateTime<Utc>) -> anyhow::Result<()> {
     let mut maxmind = MaxMind::load(&app.db).await?;
+    let fixed = app.options.maxmind_account();
+    if let Some((id, _)) = fixed
+        && maxmind.account_id != id
+    {
+        // Another account is tried at once. The database is the same for all of them.
+        let MaxMind { file, published, .. } = maxmind;
+        maxmind = MaxMind { account_id: id.to_owned(), file, published, ..MaxMind::default() };
+    }
     if !maxmind.is_set() || now - maxmind.checked_at < TimeDelta::days(1) {
         return Ok(());
     }
-    let key = license_key(app, &maxmind).context("SECRET has changed, so the key is lost");
+    let key = match fixed {
+        Some((_, key)) => Ok(key.to_owned()),
+        None => license_key(app, &maxmind).context("SECRET has changed, so the key is lost"),
+    };
     let result = match key {
         Ok(key) => update(app, maxmind.clone(), &key).await,
         Err(error) => Err(error),

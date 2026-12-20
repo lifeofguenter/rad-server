@@ -295,6 +295,14 @@ mod tests {
     }
 
     #[test]
+    fn scripts_the_minifier_cannot_read_stay_as_they_are() {
+        // The minifier gives up on template strings nested more than a thousand times.
+        let nested = format!("var  a = {}1{};", "`${".repeat(1100), "}`".repeat(1100));
+        assert_eq!(minify(&nested), nested, "the spaces stay");
+        assert_eq!(minify("var  a = 1;"), "var a=1;");
+    }
+
+    #[test]
     fn links_in_frames_lead_out_of_the_frame() {
         assert_eq!(
             retarget("<a target='_parent'></a><a target=\"_self\"></a><a target='_blank'></a>"),

@@ -198,8 +198,52 @@ mod tests {
         assert!(parse(&"a/".repeat(600)).is_empty(), "nobody asks for that");
         assert!(parse("a/b/c/d/e/f/g/h/i/j/k/l/m/n").len() <= 10);
         assert!(parse(&"zone:5|".repeat(100)).len() <= 20);
-        let Some(Part::Direct(query)) = parse(&"x,".repeat(300)).pop() else { panic!() };
-        assert!(query.groups.iter().map(Vec::len).sum::<usize>() <= 51, "with the last resort");
+        let keyword = |word: &str| vec![Term { negate: false, test: Test::Keyword(word.into()) }];
+        let mut groups = vec![keyword(" x "); MAX_TERMS];
+        groups.push(keyword(" global "));
+        assert_eq!(
+            parse(&"x,".repeat(300)),
+            [Part::Direct(Query { groups })],
+            "with the last resort"
+        );
         assert_eq!(parse("sports/football@468x60").len(), 2);
+    }
+
+    fn ad(width: i32, height: i32, format: &str) -> Ad {
+        Ad { width, height, format: format.into(), ..crate::model::test_ad(1, Creative::Text) }
+    }
+
+    fn finds(what: &str, ad: &Ad) -> bool {
+        Query::parse(what, false).matches(ad)
+    }
+
+    #[test]
+    fn heights_and_formats_narrow_down_direct_requests() {
+        let banner = ad(468, 60, "jpg");
+        assert!(finds("height:60", &banner));
+        assert!(finds("height:50-70", &banner));
+        assert!(!finds("height:61-", &banner));
+        assert!(finds("format:JPEG", &banner), "jpeg is the same format as jpg");
+        assert!(!finds("format:png", &banner));
+    }
+
+    #[test]
+    fn empty_terms_are_skipped() {
+        assert_eq!(Query::parse("468x60,, ,+", false), Query::parse("468x60", false));
+        assert!(finds("468x60,,", &ad(468, 60, "")));
+    }
+
+    #[test]
+    fn unknown_names_are_keywords() {
+        let mut tagged = ad(468, 60, "");
+        tagged.keywords = normalise_keywords("color:5");
+        assert!(finds("color:5", &tagged));
+        assert!(!finds("color:5", &ad(468, 60, "")));
+    }
+
+    #[test]
+    fn a_leading_slash_is_no_keyword_path() {
+        assert_eq!(parse("/sports/cars"), [Part::Direct(Query::parse("/sports/cars", true))]);
+        assert_eq!(parse("sports/cars").len(), 2);
     }
 }

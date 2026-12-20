@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use axum::extract::{ConnectInfo, FromRequestParts};
 use axum::http::header::{ACCEPT_LANGUAGE, ORIGIN, REFERER, USER_AGENT};
@@ -11,6 +11,7 @@ use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderName, HeaderValue};
 use chrono::{DateTime, Utc};
 use ipnet::IpNet;
+use regex::Regex;
 use reoxide_core::targeting::Facts;
 use url::form_urlencoded;
 use woothee::parser::Parser;
@@ -21,6 +22,10 @@ use crate::catalog::Snapshot;
 use crate::settings::Logging;
 
 const FORWARDED_FOR: HeaderName = HeaderName::from_static("x-forwarded-for");
+
+/// Revive's detector (Sinergi's `checkChromeOs`) gives Chrome OS the version of Chrome.
+static CHROME: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)Chrome/([\d.]*)").expect("valid"));
 
 pub struct Visitor {
     pub now: DateTime<Utc>,
@@ -209,7 +214,10 @@ fn client(user_agent: &str) -> (NameAndVersion, NameAndVersion) {
         "ChromeOS" => "Chrome OS",
         os => os,
     };
-    let os_version = client.os_version.trim_start_matches("NT ");
+    let os_version = match os {
+        "Chrome OS" => CHROME.captures(user_agent).map_or("", |found| found.extract::<1>().1[0]),
+        _ => client.os_version.trim_start_matches("NT "),
+    };
     let name = if client.name == "SamsungBrowser" { "Samsung Internet" } else { client.name };
     ((known(name), known(client.version)), (known(os), known(os_version)))
 }
@@ -269,6 +277,54 @@ mod tests {
         let only = Logging { only_user_agents: vec!["mozilla".into()], ..Logging::default() };
         assert!(is_counted(&only, "203.0.113.9", "", "Mozilla/5.0"));
         assert!(!is_counted(&only, "203.0.113.9", "", "curl/8"));
+    }
+
+    #[test]
+    fn an_empty_entry_matches_no_user_agent() {
+        let empty = || vec![String::new(), "mozilla".into()];
+        let only = Logging { only_user_agents: empty(), ..Logging::default() };
+        assert!(is_counted_agent(&only, "Mozilla/5.0"));
+        assert!(!is_counted_agent(&only, "curl/8"));
+        let ignored = Logging { ignore_user_agents: empty(), ..Logging::default() };
+        assert!(is_counted_agent(&ignored, "curl/8"));
+        assert!(!is_counted_agent(&ignored, "Mozilla/5.0"));
+    }
+
+    fn is_counted_agent(logging: &Logging, agent: &str) -> bool {
+        counts(logging, ip("203.0.113.9"), "", agent)
+    }
+
+    #[test]
+    fn phones_and_other_systems_have_the_names_offered_in_rules() {
+        let names = |agent: &str| {
+            let (browser, os) = client(agent);
+            [browser.0, browser.1, os.0, os.1]
+        };
+        assert_eq!(
+            names(
+                "Mozilla/5.0 (compatible; MSIE 10.0; Windows Phone 8.0; Trident/6.0; IEMobile/10.0; ARM; Touch; NOKIA; Lumia 920)"
+            ),
+            ["Internet Explorer", "10.0", "Windows Phone", "8.0"]
+        );
+        assert_eq!(
+            names(
+                "Mozilla/5.0 (BlackBerry; U; BlackBerry 9900; en) AppleWebKit/534.11+ (KHTML, like Gecko) Version/7.1.0.346 Mobile Safari/534.11+"
+            ),
+            ["Safari", "7.1.0.346", "BlackBerry", ""]
+        );
+        assert_eq!(
+            names(
+                "Mozilla/5.0 (Linux; Android 13; SM-S918B) AppleWebKit/537.36 (KHTML, like Gecko) SamsungBrowser/23.0 Chrome/115.0.0.0 Mobile Safari/537.36"
+            ),
+            ["Samsung Internet", "23.0", "Android", "13"]
+        );
+        let chrome_os = names(
+            "Mozilla/5.0 (X11; CrOS x86_64 14541.0.0) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+        );
+        // As in Revive (Sinergi's `checkChromeOs`), the system has the version of Chrome.
+        assert_eq!(chrome_os, ["Chrome", "120.0.0.0", "Chrome OS", "120.0.0.0"]);
+        assert_eq!(names("Mozilla/5.0 (X11; CrOS x86_64 14541.0.0)")[2..], ["Chrome OS", ""]);
+        assert_eq!(names("Nothing at all"), ["", "", "", ""].map(str::to_owned));
     }
 
     #[test]

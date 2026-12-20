@@ -693,4 +693,10 @@ mod tests {
         let over = Pace { today: pace().days.1 + Duration::days(30), ..pace() };
         assert_eq!(over.past_days(), 10);
     }
+
+    #[test]
+    fn campaigns_without_a_booking_are_never_behind() {
+        let unbooked = Pace { booked: 0, ..pace() };
+        assert_eq!((unbooked.overall(), unbooked.current()), (0.0, Some(0.0)));
+    }
 }

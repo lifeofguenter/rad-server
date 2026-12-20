@@ -316,3 +316,75 @@ fn campaigns_that_ended_are_not_shown_between_runs() {
         server.stop(&world).await;
     });
 }
+
+#[test]
+fn layers_follow_their_options() {
+    run(async |world| {
+        let agency = world.agency().await;
+        let campaign = world.campaign(&agency, 0).await;
+        let mut row = world.html_banner(&campaign, "<b>layer</b>").await.into_active_model();
+        row.alt = Set("Sale".into());
+        let banner = row.update(&world.db).await.unwrap();
+        let mut row = world.html_banner(&campaign, "<b>quiet</b>").await.into_active_model();
+        row.alt = Set("Quiet".into());
+        row.click_url = Set(String::new());
+        let quiet = row.update(&world.db).await.unwrap();
+        let (zone, other) = (world.zone(&agency).await, world.zone(&agency).await);
+        world.link(&banner, &zone).await;
+        world.link(&quiet, &other).await;
+        let server = world.serve().await;
+        let layer = async |zone: i64, query: &str| {
+            let path = format!("/d/layer.js?zoneid={zone}&{query}");
+            server.get(&browser(), &path).await.text().await.unwrap()
+        };
+        let script = layer(zone.id, "lmargin=5&rmargin=0&nobg=1&noborder=1").await;
+        for option in [
+            "\"marginLeft\":5",
+            "\"marginRight\":null",
+            "\"background\":\"\"",
+            "\"border\":\"\"",
+            "\"alt\":\"Sale\"",
+        ] {
+            assert!(script.contains(option), "{option} in {script}");
+        }
+        // Without a destination, there is nothing to say where it leads.
+        let script = layer(other.id, "").await;
+        assert!(script.contains("\"alt\":\"\""), "{script}");
+        assert!(script.contains("\"background\":\"#FFFFFF\""), "{script}");
+        server.stop(&world).await;
+    });
+}
+
+#[test]
+fn players_get_overlays_of_the_standard_size_and_only_views_that_count() {
+    run(async |world| {
+        let agency = world.agency().await;
+        let campaign = world.campaign(&agency, 0).await;
+        let mut ids = Vec::new();
+        for (width, height) in [(0, 60), (300, 0)] {
+            let video = json!({
+                "overlay": { "format": "html" },
+                "impression_urls": ["https://pixel.example/a"],
+            });
+            let banner = video_banner(&world, &campaign, BannerKind::VideoOverlay, video).await;
+            let mut row = banner.into_active_model();
+            row.width = Set(width);
+            row.height = Set(height);
+            ids.push(row.update(&world.db).await.unwrap().id);
+        }
+        let mut settings = reoxide_server::settings::Settings::default();
+        settings.logging.impressions = false;
+        settings.save(&world.db).await.unwrap();
+        let server = world.serve().await;
+        for id in ids {
+            let path = format!("/d/vast?bannerid={id}");
+            let document = server.get(&browser(), &path).await.text().await.unwrap();
+            assert!(document.contains("<NonLinear width=\"600\" height=\"40\""), "{document}");
+            // The other ad server still counts its own.
+            let first = element(&document, "<Impression id=\"primary\"");
+            assert_eq!(first, "https://pixel.example/a");
+            assert!(!document.contains("/d/view"), "{document}");
+        }
+        server.stop(&world).await;
+    });
+}

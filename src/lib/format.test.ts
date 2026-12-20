@@ -8,11 +8,15 @@ import { periodBefore, periodOf } from "@/components/period";
 import {
   addDays,
   browserTimezone,
+  formatCompact,
   formatDateTime,
   formatDay,
   formatDays,
   formatDuration,
+  formatFigure,
   formatMoment,
+  formatMoney,
+  formatNumber,
   formatPercent,
   formatSize,
   today,
@@ -206,6 +210,42 @@ describe("numbers", () => {
     expect(formatPercent(0.5, 0)).toBe("50%");
     expect(formatSize(468, 60)).toBe("468 x 60");
     expect(formatSize(null, 60)).toBe("* x 60");
+    expect(formatSize(300, null)).toBe("300 x *");
     expect(formatSize(0, 0)).toBe("Any size");
+  });
+});
+
+describe("figures", () => {
+  const FIGURES = {
+    requests: 12_345,
+    impressions: 10_000,
+    clicks: 25,
+    ctr: 0.0025,
+    conversions: 3,
+    pending_conversions: 1,
+    impression_sr: 0.0001,
+    click_sr: 0.12,
+    revenue: 1234.5,
+    basket_value: 99.999,
+    items: 7,
+    ecpm: 123.45,
+    ecpc: 49.38,
+    ecps: 411.5,
+  };
+
+  test("counts are whole, ratios are percentages and the rest is money", () => {
+    expect(formatFigure("requests", FIGURES, 2)).toBe("12,345");
+    expect(formatFigure("pending_conversions", FIGURES, 2)).toBe("1");
+    expect(formatFigure("ctr", FIGURES, 2)).toBe("0.25%");
+    expect(formatFigure("click_sr", FIGURES, 0)).toBe("12%");
+    expect(formatFigure("revenue", FIGURES, 2)).toBe("1,234.50");
+    expect(formatFigure("basket_value", FIGURES, 2)).toBe("100.00");
+  });
+
+  test("numbers are grouped, and short on the axis of a chart", () => {
+    expect(formatNumber(1_234_567.6)).toBe("1,234,568");
+    expect(formatMoney(0.5)).toBe("0.50");
+    expect(formatCompact(1_250_000)).toBe("1.3M");
+    expect(formatCompact(950)).toBe("950");
   });
 });

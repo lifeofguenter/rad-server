@@ -36,7 +36,8 @@ function AllowedKinds<T extends string>({ name, legend, kinds }: KindProps<T>) {
       render={({ field: { value, onChange }, fieldState: { error } }) => {
         const disabled = value as T[];
         return (
-          <fieldset className="grid gap-3 border-b py-4">
+          // The name lets problems that the server finds with the list be shown here.
+          <fieldset name={name} className="grid gap-3 border-b py-4">
             <legend className="sr-only">{legend}</legend>
             {options(kinds).map(([kind, text]) => (
               <label key={kind} className="inline-flex items-center gap-2">
@@ -155,7 +156,7 @@ const SECTIONS: Record<string, Group> = {
   email: {
     title: "Email",
     groups: ["email"],
-    show: ({ can_send_email }) => (
+    show: ({ can_send_email, fixed_sender }) => (
       <Card title="Email">
         <Fixed label="Mail server">
           <Status tone={can_send_email ? "success" : "warning"}>
@@ -163,8 +164,14 @@ const SECTIONS: Record<string, Group> = {
           </Status>
         </Fixed>
         <CheckRow name="email.enabled" label="Send emails to advertisers and managers" />
-        <TextRow name="email.from_name" label="From name" />
-        <TextRow name="email.from_address" label="From address" type="email" />
+        {fixed_sender ? (
+          <Fixed label="From">{fixed_sender}</Fixed>
+        ) : (
+          <>
+            <TextRow name="email.from_name" label="From name" />
+            <TextRow name="email.from_address" label="From address" type="email" />
+          </>
+        )}
         <TextRow name="email.from_company" label="From company" />
         <CheckRow name="email.use_manager_details" label="Send in the name of the manager" />
         <CheckRow name="email.log_outgoing" label="Log all outgoing emails" />
@@ -288,7 +295,7 @@ function Geotargeting() {
     <>
       <PageHead title="Geotargeting" />
       <Loaded query={query}>
-        {({ databases, account_id, has_license_key, checked_at, problem }) => (
+        {({ databases, account_id, has_license_key, checked_at, problem, is_fixed }) => (
           <>
             {problem && (
               <Notice kind="error">
@@ -304,12 +311,21 @@ function Geotargeting() {
                 </Fixed>
               ))}
             </Card>
-            <ApiForm
-              values={{ account_id, license_key: "" }}
-              save={(form) => api.put<GeotargetingView>("/settings/geotargeting", form)}
-            >
-              <MaxMindFields hasKey={has_license_key} />
-            </ApiForm>
+            {is_fixed ? (
+              <Card title="MaxMind account">
+                <Fixed label="Account ID">{account_id}</Fixed>
+                <Fixed label="License key">
+                  <Status tone="success">Set</Status>
+                </Fixed>
+              </Card>
+            ) : (
+              <ApiForm
+                values={{ account_id, license_key: "" }}
+                save={(form) => api.put<GeotargetingView>("/settings/geotargeting", form)}
+              >
+                <MaxMindFields hasKey={has_license_key} />
+              </ApiForm>
+            )}
           </>
         )}
       </Loaded>

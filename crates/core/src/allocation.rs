@@ -452,6 +452,50 @@ mod tests {
         assert_eq!(find(&result, 1, 1).requested, 10.0);
     }
 
+    #[test]
+    fn banners_without_zone_traffic_are_only_selected_directly() {
+        let direct = Allocation {
+            ad_id: 1,
+            zone_id: 0,
+            required: 50.0,
+            requested: 50.0,
+            to_be_delivered: true,
+        };
+        assert_eq!(allocate(&[demand(1, 5, 50.0, &[])], &HashMap::new(), 10.0), [direct]);
+        assert_eq!(
+            allocate(&[demand(1, 5, 50.0, &[1])], &HashMap::new(), 0.0),
+            [direct],
+            "no forecast and no default to spread the need by"
+        );
+    }
+
+    /// Revive's `_allocateRequestedImpressions` leaves allocations of 0 impressions alone.
+    #[test]
+    fn banners_that_need_nothing_from_a_full_zone_stay_deliverable() {
+        let forecasts = HashMap::from([(1, 100.0)]);
+        let result = allocate(
+            &[demand(1, 10, 100.0, &[1]), demand(2, 5, 0.0, &[1]), demand(3, 5, 40.0, &[1])],
+            &forecasts,
+            10.0,
+        );
+        let nothing = Allocation {
+            ad_id: 2,
+            zone_id: 1,
+            required: 0.0,
+            requested: 0.0,
+            to_be_delivered: true,
+        };
+        assert_eq!(find(&result, 2, 1), nothing);
+        let crowded_out = Allocation {
+            ad_id: 3,
+            zone_id: 1,
+            required: 40.0,
+            requested: 40.0,
+            to_be_delivered: false,
+        };
+        assert_eq!(find(&result, 3, 1), crowded_out);
+    }
+
     proptest! {
         #[test]
         fn zones_are_never_oversold(

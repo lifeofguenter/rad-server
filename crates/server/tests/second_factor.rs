@@ -810,3 +810,78 @@ fn without_a_host_name_there_are_only_apps() {
         server.stop(&world).await;
     });
 }
+
+#[test]
+fn an_app_stays_while_the_passkeys_cannot_be_used_here() {
+    run(async |world: World| {
+        use sea_orm::{ActiveModelTrait, ActiveValue::Set};
+        let id = anna(&world).await;
+        let server = world.serve().await;
+        let client = Client::login(&server, "anna").await;
+        let laptop = passkey::ActiveModel {
+            user_id: Set(id),
+            credential_id: Set(vec![1, 2, 3]),
+            name: Set("Laptop".into()),
+            credential: Set(json!({})),
+            created_at: Set(chrono::Utc::now()),
+            ..Default::default()
+        };
+        laptop.insert(&world.db).await.unwrap();
+        let remove = json!({ "current_password": PASSWORD });
+        let problem = client.delete_with("/me/app", remove).await.fails(409);
+        assert_eq!(problem["message"], "The last second factor cannot be removed");
+        server.stop(&world).await;
+    });
+}
+
+#[test]
+fn passkeys_are_only_asked_of_users_who_have_one() {
+    run(async |world: World| {
+        anna(&world).await;
+        let server = serve(&world).await;
+        Client::login(&server, "anna").await;
+        let client = Client::new(&server);
+        client.post("/session", password_of("anna")).await.ok();
+        let problem = client.post("/session/second-factor/passkey", json!({})).await.fails(409);
+        assert_eq!(problem["message"], "There is no passkey");
+        server.stop(&world).await;
+    });
+}
+
+#[test]
+fn passkeys_of_users_without_a_name_carry_the_username() {
+    run(async |world: World| {
+        use sea_orm::{ActiveModelTrait, ActiveValue::Set, IntoActiveModel};
+        let id = anna(&world).await;
+        let row = user::Entity::find_by_id(id).one(&world.db).await.unwrap().unwrap();
+        let mut row = row.into_active_model();
+        row.name = Set(String::new());
+        row.update(&world.db).await.unwrap();
+        let server = serve(&world).await;
+        let client = Client::new(&server);
+        client.post("/session", password_of("anna")).await.ok();
+        let options = client.post("/session/new-factor/passkey", json!({})).await.ok();
+        assert_eq!(options["publicKey"]["user"]["displayName"], "anna");
+        server.stop(&world).await;
+    });
+}
+
+#[test]
+fn an_app_can_go_while_a_passkey_is_left() {
+    run(async |world: World| {
+        anna(&world).await;
+        let server = serve(&world).await;
+        let mut device = Device::new();
+        let client = Client::new(&server);
+        first_login(&client, &mut device, "anna").await;
+        let right = json!({ "current_password": PASSWORD });
+        let key = client.post("/me/app", right.clone()).await.ok()["key"].clone();
+        let code = json!({ "code": app_code(key.as_str().unwrap(), 0) });
+        client.put("/me/app", code).await.ok();
+        assert_eq!(authenticator_app::Entity::find().count(&world.db).await.unwrap(), 1);
+        assert_eq!(client.delete_with("/me/app", right).await.status, 204);
+        assert_eq!(authenticator_app::Entity::find().count(&world.db).await.unwrap(), 0);
+        client.get("/session").await.ok();
+        server.stop(&world).await;
+    });
+}

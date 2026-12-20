@@ -174,3 +174,74 @@ impl<S: Send + Sync, T: DeserializeOwned + Validate> FromRequest<S> for Valid<T>
         Ok(Self(value))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn with(code: &'static str, params: &[(&'static str, i64)]) -> String {
+        let mut error = ValidationError::new(code);
+        for (name, value) in params {
+            error.add_param((*name).into(), value);
+        }
+        describe(&error)
+    }
+
+    #[test]
+    fn problems_without_a_message_are_described_by_their_kind() {
+        assert_eq!(with("email", &[]), "Not a valid email address");
+        assert_eq!(with("url", &[]), "Not a valid URL");
+        assert_eq!(with("length", &[("min", 1), ("max", 9)]), "Required");
+        assert_eq!(with("length", &[("min", 2), ("max", 9)]), "At most 9 characters");
+        assert_eq!(with("range", &[("min", 1), ("max", 9)]), "Must be between 1 and 9");
+        assert_eq!(with("range", &[("min", 1)]), "Must be at least 1");
+        assert_eq!(with("range", &[("max", 9)]), "Must be at most 9");
+        assert_eq!(with("range", &[]), "Out of range");
+        assert_eq!(with("regex", &[]), "Not valid");
+    }
+
+    #[derive(Debug, serde::Deserialize, Validate)]
+    struct Row {
+        #[validate(length(min = 1))]
+        first_name: String,
+    }
+
+    #[derive(Debug, serde::Deserialize, Validate)]
+    struct Form {
+        #[validate(nested)]
+        rows: Vec<Row>,
+    }
+
+    #[test]
+    fn problems_of_rows_are_listed_with_their_number() {
+        let rows = vec![Row { first_name: "a".into() }, Row { first_name: String::new() }];
+        let errors = Form { rows }.validate().unwrap_err();
+        let mut fields = BTreeMap::new();
+        collect(&errors, &mut fields);
+        assert_eq!(fields["rows"], "Row 2, first name: Required");
+    }
+
+    #[test]
+    fn failures_of_databases_and_caches_are_internal() {
+        let error = Error::from(DbErr::Custom("gone".into()));
+        assert!(matches!(error, Error::Internal(_)), "{error:?}");
+        let error = Error::from(redis::RedisError::from((redis::ErrorKind::Io, "gone")));
+        assert!(matches!(error, Error::Internal(_)), "{error:?}");
+    }
+
+    #[tokio::test]
+    async fn forms_that_are_no_json_are_malformed() {
+        let request = Request::builder()
+            .method("PUT")
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from("{"))
+            .unwrap();
+        let error = Valid::<Form>::from_request(request, &()).await.err().unwrap();
+        let response = error.into_response();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let problem: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let message = problem["message"].as_str().unwrap();
+        assert!(message.contains("EOF while parsing an object"), "{message}");
+    }
+}

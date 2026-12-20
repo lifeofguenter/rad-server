@@ -858,16 +858,17 @@ mod tests {
     }
 
     fn problems(kind: BannerKind, json: serde_json::Value) -> Vec<String> {
-        match form(json).check(kind, false, false) {
-            Ok(()) => Vec::new(),
-            Err(Error::Invalid(errors)) => {
-                let mut names: Vec<_> =
-                    errors.field_errors().into_keys().map(|name| name.into_owned()).collect();
-                names.sort();
-                names
+        let errors = match form(json).check(kind, false, false) {
+            Err(Error::Invalid(errors)) => errors,
+            other => {
+                assert!(other.is_ok(), "{other:?}");
+                return Vec::new();
             }
-            Err(other) => panic!("{other}"),
-        }
+        };
+        let mut names: Vec<_> =
+            errors.field_errors().into_keys().map(|name| name.into_owned()).collect();
+        names.sort();
+        names
     }
 
     #[test]
@@ -938,7 +939,8 @@ mod tests {
         }));
         text.check(BannerKind::Text, false, false).unwrap();
         assert_eq!((text.width, text.height), (0, 0));
-        assert!(text.html.is_empty() && text.image_url.is_empty() && !text.iframe_friendly);
+        let dropped = (text.html.as_str(), text.image_url.as_str(), text.iframe_friendly);
+        assert_eq!(dropped, ("", "", false));
 
         let mut video = form(serde_json::json!({ "video": {
             "source": "upload", "file_url": "https://x.example/old.mp4", "duration_seconds": 5,

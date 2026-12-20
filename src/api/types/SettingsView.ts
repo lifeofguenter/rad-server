@@ -5,4 +5,9 @@ export type SettingsView = { settings: Settings,
 /**
  * What the server was started with, which cannot be changed here.
  */
-delivery_url: string, admin_url: string, can_send_email: boolean, };
+delivery_url: string, admin_url: string, can_send_email: boolean, 
+/**
+ * Sender of all emails, if the server was started with one. It replaces `from_name` and
+ * `from_address` then.
+ */
+fixed_sender: string | null, };

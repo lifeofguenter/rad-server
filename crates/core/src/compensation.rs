@@ -242,6 +242,33 @@ mod tests {
     }
 
     #[test]
+    fn factors_beyond_the_limits_move_halfway_towards_them() {
+        let adjusted = |ad| {
+            let result = &priorities(&zone(1000.0, vec![ad]))[0];
+            (result.factor, result.factor_limited)
+        };
+        // 1e9 x 4 is above the maximum: halfway from 1e9 to the maximum.
+        assert_eq!(
+            adjusted(ad(100.0, past(400.0, 100.0, 1e9))),
+            (1e9 + (MAX_FACTOR - 1e9) / 2.0, true)
+        );
+        // An old factor already above the maximum would stay above it halfway, so half the
+        // maximum is used, as in Revive.
+        assert_eq!(adjusted(ad(100.0, past(200.0, 100.0, 1e12))), (MAX_FACTOR / 2.0, true));
+        // 1e-9 / 10 is below the minimum: halfway from 1e-9 down to the minimum.
+        assert_eq!(
+            adjusted(ad(100.0, past(100.0, 1000.0, 1e-9))),
+            (1e-9 - (1e-9 - MIN_FACTOR) / 2.0, true)
+        );
+    }
+
+    #[test]
+    fn factors_too_large_to_calculate_keep_the_old_one() {
+        let result = &priorities(&zone(1000.0, vec![ad(100.0, past(f64::MAX, 0.5, 4.0))]))[0];
+        assert_eq!((result.factor, result.factor_limited), (4.0, false));
+    }
+
+    #[test]
     fn without_an_old_factor_the_ratio_is_used() {
         let past = Past { factor: None, ..past(100.0, 40.0, 1.0) };
         assert_eq!(factor(ad(100.0, past)), 2.5);

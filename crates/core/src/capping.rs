@@ -210,6 +210,20 @@ mod tests {
         let seen = Seen::default();
         assert!(is_capped(rule, ID, &seen, Viewer::New, false, NOW));
         assert!(!is_capped(rule, ID, &seen, Viewer::New, true, NOW));
+        let session = CapRule { session: 1, ..Default::default() };
+        assert!(is_capped(session, ID, &seen, Viewer::New, false, NOW));
+        assert!(!is_capped(session, ID, &seen, Viewer::Known, false, NOW));
+    }
+
+    #[test]
+    fn session_cap_with_block_only_blocks_once_reached() {
+        let rule = CapRule { session: 2, block: 3600, ..Default::default() };
+        let mut seen = Seen::default();
+        view(rule, &mut seen, NOW);
+        assert!(!capped(rule, &seen, NOW + 1), "one of two views in the session");
+        view(rule, &mut seen, NOW + 1);
+        assert!(capped(rule, &seen, NOW + 1 + 3600));
+        assert!(!capped(rule, &seen, NOW + 1 + 3601));
     }
 
     #[test]

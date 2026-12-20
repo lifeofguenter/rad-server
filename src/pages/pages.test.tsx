@@ -375,6 +375,54 @@ describe("types of banners", () => {
   });
 });
 
+describe("email settings", () => {
+  const ADMIN: Current = { ...MANAGER, account: { ...MANAGER.account, kind: "admin", entity_id: null }, is_admin: true };
+  const email = {
+    from_name: "Ad Operations",
+    from_address: "ads@example.com",
+    from_company: "",
+    use_manager_details: true,
+    log_outgoing: false,
+    enabled: true,
+  };
+  const view = (more: object) => ({
+    settings: { email, priority: { interval_minutes: 60 } },
+    delivery_url: "https://ads.example",
+    admin_url: "https://ads.example",
+    can_send_email: true,
+    fixed_sender: null,
+    ...more,
+  });
+
+  test("the sender is entered here", async () => {
+    const sent = answer({ "GET /session": ADMIN, "GET /session/accounts": [], "GET /settings": view({}), "PUT /settings": {} });
+    const { user } = open("/settings/email");
+    const name = await screen.findByRole("textbox", { name: /^From name/ });
+    expect(screen.getByText("Configured")).toBeVisible();
+    await user.clear(name);
+    await user.type(name, "Ads");
+    await user.click(screen.getByRole("button", { name: "Save changes" }));
+    await waitFor(() =>
+      expect(sent.find(({ method }) => method === "PUT")?.body).toEqual({ email: { ...email, from_name: "Ads" } }),
+    );
+  });
+
+  test("a sender that comes with the server cannot be changed", async () => {
+    const fixed_sender = "Ad Server <noreply@example.com>";
+    answer({
+      "GET /session": ADMIN,
+      "GET /session/accounts": [],
+      "GET /settings": view({ can_send_email: false, fixed_sender }),
+    });
+    open("/settings/email");
+    expect(await screen.findByText(fixed_sender)).toBeVisible();
+    expect(screen.getByText("Missing")).toBeVisible();
+    expect(screen.queryByRole("textbox", { name: /^From name/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole("textbox", { name: /^From address/ })).not.toBeInTheDocument();
+    expect(screen.getByRole("textbox", { name: /^From company/ })).toBeVisible();
+  });
+});
+
 describe("accounts", () => {
   test("another tab that changes the account is noticed", async () => {
     let current: Current = MANAGER;
@@ -1361,7 +1409,7 @@ describe("what a form asks for", () => {
 
 describe("geotargeting", () => {
   const ADMIN: Current = { ...MANAGER, account: { ...MANAGER.account, kind: "admin", entity_id: null }, is_admin: true };
-  const NOTHING = { databases: [], account_id: "", has_license_key: false, checked_at: null, problem: "" };
+  const NOTHING = { databases: [], account_id: "", has_license_key: false, checked_at: null, problem: "", is_fixed: false };
 
   test("an account at MaxMind is all it takes", async () => {
     const answers = {
@@ -1385,11 +1433,25 @@ describe("geotargeting", () => {
     const databases = [{ file: null, state: "open", kind: "GeoLite2-City", built_at: "2026-12-18T10:00:00Z" }];
     const problem = "MaxMind allows no more downloads today";
     const checked_at = "2026-12-20T10:00:00Z";
-    answer({ ...answers, "GET /settings/geotargeting": { databases, account_id: "42", has_license_key: true, checked_at, problem } });
+    answer({ ...answers, "GET /settings/geotargeting": { ...NOTHING, databases, account_id: "42", has_license_key: true, checked_at, problem } });
     open("/settings/geotargeting");
     expect(await screen.findByText("GeoLite2-City")).toBeVisible();
     expect(screen.getByText(/no more downloads today/)).toBeVisible();
     expect(screen.getByLabelText(/^License key/)).not.toBeRequired();
+  });
+
+  test("an account that comes with the server cannot be changed", async () => {
+    const databases = [{ file: null, state: "open", kind: "GeoLite2-City", built_at: "2026-12-18T10:00:00Z" }];
+    answer({
+      "GET /session": ADMIN,
+      "GET /settings/geotargeting": { ...NOTHING, databases, account_id: "42", has_license_key: true, is_fixed: true },
+    });
+    open("/settings/geotargeting");
+    expect(await screen.findByText("GeoLite2-City")).toBeVisible();
+    expect(screen.getByText("42")).toBeVisible();
+    expect(screen.getByText("Set")).toBeVisible();
+    expect(screen.queryByRole("textbox")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Save changes" })).not.toBeInTheDocument();
   });
 
   test("without a database no rule about places is offered, and old ones are marked", async () => {

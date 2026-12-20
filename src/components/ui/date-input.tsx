@@ -34,6 +34,7 @@ const toDay = (date: Date) => {
 
 type Props = {
   id?: string;
+  name?: string;
   value: string | null;
   onChange: (day: string | null) => void;
   invalid?: boolean;

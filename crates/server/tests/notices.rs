@@ -6,13 +6,16 @@ use chrono::{DateTime, Utc};
 use common::{Agency, World, run};
 use reoxide_entity::enums::*;
 use reoxide_entity::{
-    account_preference, account_user, ad_stat, advertiser, campaign, event_log, maintenance_run,
-    manager, user,
+    account_preference, account_user, ad_stat, advertiser, banner, campaign, event_log,
+    maintenance_run, manager, user,
 };
+use reoxide_server::app::App;
 use reoxide_server::mail::Mailer;
 use reoxide_server::maintenance;
 use reoxide_server::settings::Settings;
-use sea_orm::{ActiveModelTrait, ActiveValue::Set, ConnectionTrait, EntityTrait, IntoActiveModel};
+use sea_orm::{
+    ActiveModelTrait, ActiveValue::Set, ConnectionTrait, EntityTrait, IntoActiveModel, QueryOrder,
+};
 
 fn at(time: &str) -> DateTime<Utc> {
     format!("2026-12-{time}Z").parse().unwrap()
@@ -124,6 +127,52 @@ fn advertisers_hear_when_a_campaign_stops() {
         assert_eq!(mailer.sent().await.len(), 4, "nothing new");
         let log = event_log::Entity::find().all(&world.db).await.unwrap();
         assert_eq!(log.iter().filter(|row| row.kind == "status_mailed").count(), 2);
+    });
+}
+
+#[test]
+fn a_sender_that_comes_with_the_server_sends_everything_and_replies_reach_the_manager() {
+    run(async |world| {
+        configure(&world).await;
+        let agency = world.agency().await;
+        let mut manager: manager::ActiveModel = agency.manager.clone().into();
+        manager.email = Set("manager@agency.example".into());
+        manager.contact = Set("Kim".into());
+        manager.update(&world.db).await.unwrap();
+        change_advertiser(&world, &agency, |row| row.report_status_changes = Set(true)).await;
+        let campaign = world.campaign(&agency, 0).await;
+        change_campaign(&world, &campaign, |row| row.target_impressions = Set(Some(1500))).await;
+        let banner = world.html_banner(&campaign, "ad").await;
+        impressions(&world, "16T08:00:00", banner.id, 1500).await;
+
+        let sender = "Ad Server <noreply@server.example>".parse().unwrap();
+        let mailer = Mailer::stub("https://admin.example").with_sender(Some(sender));
+        maintenance::run(&world.db, &mailer, at("16T10:00:05")).await.unwrap();
+        let sent = mailer.sent().await;
+        assert_eq!(recipients(&sent), ["alex@shop.example"]);
+        let stopped = &sent[0].1;
+        assert!(stopped.contains("From: \"Ad Server\" <noreply@server.example>"), "{stopped}");
+        assert!(stopped.contains("Reply-To: Kim <manager@agency.example>"), "{stopped}");
+
+        // Without the manager's details it is all the server's.
+        let mut settings = Settings::load(&world.db).await.unwrap();
+        settings.email.use_manager_details = false;
+        let config = mailer.fixed(&settings.email);
+        assert_eq!(
+            (config.from_name.as_str(), config.from_address.as_str()),
+            ("Ad Server", "noreply@server.example")
+        );
+        settings.save(&world.db).await.unwrap();
+        let other = world.campaign(&agency, 0).await;
+        change_campaign(&world, &other, |row| row.target_impressions = Set(Some(1500))).await;
+        let banner = world.html_banner(&other, "ad").await;
+        impressions(&world, "16T10:00:00", banner.id, 1500).await;
+        maintenance::run(&world.db, &mailer, at("16T11:00:05")).await.unwrap();
+        let sent = mailer.sent().await;
+        let stopped = &sent.last().unwrap().1;
+        assert!(stopped.contains("From: \"Ad Server\" <noreply@server.example>"), "{stopped}");
+        assert!(!stopped.contains("Reply-To:"), "{stopped}");
+        assert!(stopped.contains("Regards,\r\n   Ad Server"), "{stopped}");
     });
 }
 
@@ -281,5 +330,327 @@ fn nothing_is_sent_without_a_mail_server_or_if_turned_off() {
         assert!(mailer.sent().await.is_empty());
         let row = campaign::Entity::find_by_id(campaign.id).one(&world.db).await.unwrap();
         assert_eq!(row.unwrap().status, CampaignStatus::Expired);
+    });
+}
+
+/// The line under the head of a campaign.
+const RULE: &str = "=======================================================";
+
+/// The plain text of an email, decoded from what the mail server gets.
+fn plain(message: &str) -> String {
+    let (_, part) = message.split_once("Content-Type: text/plain; charset=utf-8\r\n").unwrap();
+    let (headers, body) = part.split_once("\r\n\r\n").unwrap();
+    let body = body.split("\r\n--").next().unwrap();
+    let body = if headers.contains("quoted-printable") {
+        let mut bytes = body.replace("=\r\n", "").into_bytes().into_iter();
+        let mut decoded = Vec::new();
+        while let Some(byte) = bytes.next() {
+            if byte != b'=' {
+                decoded.push(byte);
+                continue;
+            }
+            let hex = [bytes.next().unwrap(), bytes.next().unwrap()];
+            decoded.push(u8::from_str_radix(std::str::from_utf8(&hex).unwrap(), 16).unwrap());
+        }
+        String::from_utf8(decoded).unwrap()
+    } else {
+        body.to_owned()
+    };
+    body.replace("\r\n", "\n")
+}
+
+#[test]
+fn advertisers_hear_when_a_campaign_starts() {
+    run(async |world| {
+        configure(&world).await;
+        let agency = world.agency().await;
+        // Without a contact the name of the manager is used.
+        let mut manager: manager::ActiveModel = agency.manager.clone().into();
+        manager.email = Set("manager@agency.example".into());
+        manager.update(&world.db).await.unwrap();
+        change_advertiser(&world, &agency, |row| {
+            row.contact = Set("Alex".into());
+            row.report_status_changes = Set(true);
+            row.report = Set(true);
+        })
+        .await;
+        let campaign = world.campaign(&agency, 0).await;
+        change_campaign(&world, &campaign, |row| {
+            row.status = Set(CampaignStatus::Awaiting);
+            row.starts_at = Set(Some(at("16T10:00:00")));
+        })
+        .await;
+        let banner = world.html_banner(&campaign, "ad").await;
+        let mut unlinked = banner.clone().into_active_model();
+        unlinked.click_url = Set(String::new());
+        unlinked.update(&world.db).await.unwrap();
+
+        let mailer = Mailer::stub("https://admin.example");
+        maintenance::run(&world.db, &mailer, at("16T10:00:05")).await.unwrap();
+        let sent = mailer.sent().await;
+        assert_eq!(recipients(&sent), ["alex@shop.example"], "no report without statistics");
+        let started = &sent[0].1;
+        assert!(started.contains("Subject: Campaign activated: Advertiser"), "{started}");
+        assert!(started.contains("From: Manager <manager@agency.example>"), "{started}");
+        let text = format!(
+            "Dear Alex,\n\nYour campaign shown below has been activated because\nthe campaign \
+             activation date has been reached.\n\nCampaign [id{campaign}] Campaign\n\
+             https://admin.example/statistics/campaigns/{campaign}\n{RULE}\n\n Banner  \
+             [id{banner}] Banner\n\n\nRegards,\n   Manager",
+            campaign = campaign.id,
+            banner = banner.id,
+        );
+        assert_eq!(plain(started), text);
+        let log = event_log::Entity::find().all(&world.db).await.unwrap();
+        let kinds: Vec<_> = log.iter().map(|row| row.kind.as_str()).collect();
+        assert_eq!(kinds, ["campaign_started", "status_mailed"]);
+    });
+}
+
+async fn add_stat(world: &World, banner_id: i64, counts: (i64, i64, i64, i64)) {
+    let (requests, impressions, clicks, conversions) = counts;
+    let row = ad_stat::ActiveModel {
+        interval_start: Set(at("16T08:00:00")),
+        campaign_id: Set(world.campaign_of(banner_id).await),
+        banner_id: Set(banner_id),
+        zone_id: Set(1),
+        requests: Set(requests),
+        impressions: Set(impressions),
+        clicks: Set(clicks),
+        conversions: Set(conversions),
+        ..Default::default()
+    };
+    ad_stat::Entity::insert(row).exec_without_returning(&world.db).await.unwrap();
+}
+
+#[test]
+fn a_campaign_that_reaches_its_click_and_sales_targets_says_so() {
+    run(async |world| {
+        configure(&world).await;
+        let agency = world.agency().await;
+        change_advertiser(&world, &agency, |row| {
+            row.contact = Set("Alex".into());
+            row.report_status_changes = Set(true);
+            row.report = Set(true);
+        })
+        .await;
+        let campaign = world.campaign(&agency, 0).await;
+        change_campaign(&world, &campaign, |row| {
+            row.target_clicks = Set(Some(3));
+            row.target_conversions = Set(Some(1));
+        })
+        .await;
+        let shown = world.html_banner(&campaign, "ad").await;
+        let gone = world.html_banner(&campaign, "ad").await;
+        let idle = world.html_banner(&campaign, "ad").await;
+        add_stat(&world, shown.id, (100, 100, 3, 1)).await;
+        add_stat(&world, gone.id, (50, 50, 0, 0)).await;
+        add_stat(&world, idle.id, (7, 0, 0, 0)).await;
+        // Its statistics stay.
+        banner::Entity::delete_by_id(gone.id).exec(&world.db).await.unwrap();
+
+        let mailer = Mailer::stub("https://admin.example");
+        maintenance::run(&world.db, &mailer, at("16T10:00:05")).await.unwrap();
+        let sent = mailer.sent().await;
+        assert_eq!(recipients(&sent), ["alex@shop.example", "alex@shop.example"]);
+        let stopped = plain(&sent[0].1);
+        let text = format!(
+            "Dear Alex,\n\nYour campaign shown below has been deactivated because:\n  - there are \
+             no Clicks remaining\n  - there are no Sales remaining.\n\nCampaign [id{campaign}] \
+             Campaign\nhttps://admin.example/statistics/campaigns/{campaign}\n{RULE}\n\n Banner  \
+             [id{shown}] Banner\n  linked to: https://shop.example/landing\n\n Banner  [id{idle}] \
+             Banner\n  linked to: https://shop.example/landing\n\n\nRegards,\n   Manager",
+            campaign = campaign.id,
+            shown = shown.id,
+            idle = idle.id,
+        );
+        assert_eq!(stopped, text);
+
+        let report = plain(&sent[1].1);
+        assert!(sent[1].1.contains("Subject: Advertiser report: Advertiser"), "{report}");
+        let deleted = format!(" Banner  [id{}] Deleted banner\n ---", gone.id);
+        assert!(report.contains(&deleted), "{report}");
+        assert!(report.contains("\n  Conversions (Total):               1\n"), "{report}");
+        assert!(!report.contains(&format!("[id{}]", idle.id)), "nothing to tell: {report}");
+    });
+}
+
+async fn add_person(world: &World, account_id: i64, name: &str, email: &str) {
+    let row = user::ActiveModel {
+        username: Set(name.to_lowercase()),
+        name: Set(name.into()),
+        email: Set(email.into()),
+        ..Default::default()
+    };
+    let user = row.insert(&world.db).await.unwrap();
+    let link = account_user::ActiveModel {
+        account_id: Set(account_id),
+        user_id: Set(user.id),
+        ..Default::default()
+    };
+    account_user::Entity::insert(link).exec_without_returning(&world.db).await.unwrap();
+}
+
+#[test]
+fn each_address_gets_a_warning_once_and_only_what_it_asked_for() {
+    run(async |world| {
+        configure(&world).await;
+        let agency = world.agency().await;
+        change_advertiser(&world, &agency, |row| row.contact = Set("Alex".into())).await;
+        // The same person works for the manager. There is no administrator.
+        add_person(&world, agency.manager.account_id, "Alex", "ALEX@shop.example").await;
+        let no_counting = account_preference::ActiveModel {
+            account_id: Set(agency.advertiser.account_id),
+            name: Set("warn_email_advertiser_impression_limit".into()),
+            value: Set(0.into()),
+        };
+        let insert = account_preference::Entity::insert(no_counting);
+        insert.exec_without_returning(&world.db).await.unwrap();
+        let campaign = world.campaign(&agency, 0).await;
+        change_campaign(&world, &campaign, |row| {
+            row.target_impressions = Set(Some(1000));
+            row.ends_at = Set(Some(at("18T12:30:00")));
+        })
+        .await;
+        let banner = world.html_banner(&campaign, "ad").await;
+
+        let mailer = Mailer::stub("https://admin.example");
+        impressions(&world, "16T08:00:00", banner.id, 850).await;
+        impressions(&world, "16T10:00:00", banner.id, 20).await;
+        impressions(&world, "16T11:00:00", banner.id, 60).await;
+        for hour in [10, 11, 12] {
+            maintenance::run(&world.db, &mailer, at(&format!("16T{hour}:00:05"))).await.unwrap();
+        }
+        let sent = mailer.sent().await;
+        assert_eq!(recipients(&sent), ["ALEX@shop.example"], "only the manager counts");
+        let low = "The campaign belonging to Advertiser shown below has less than 100 impressions";
+        assert!(plain(&sent[0].1).contains(low), "{}", sent[0].1);
+
+        for _ in 0..2 {
+            maintenance::run(&world.db, &mailer, at("16T13:00:05")).await.unwrap();
+        }
+        let sent = mailer.sent().await;
+        assert_eq!(recipients(&sent[1..]), ["alex@shop.example"], "once for both accounts");
+        let ending = "Your campaign shown below is due to end on 2026-12-18.";
+        assert!(plain(&sent[1].1).contains(ending), "{}", sent[1].1);
+    });
+}
+
+#[test]
+fn status_emails_are_only_about_campaigns_that_are_still_there_and_wanted() {
+    run(async |world| {
+        configure(&world).await;
+        let agency = world.agency().await;
+        change_advertiser(&world, &agency, |row| row.report_status_changes = Set(true)).await;
+        let deleted = world.campaign(&agency, 0).await;
+        change_campaign(&world, &deleted, |row| row.ends_at = Set(Some(at("16T09:00:00")))).await;
+        // Another advertiser of the manager does not want to hear about it.
+        let quiet = advertiser::ActiveModel {
+            manager_id: Set(agency.manager.id),
+            account_id: Set(world.account(AccountKind::Advertiser, "Quiet").await),
+            name: Set("Quiet".into()),
+            email: Set("quiet@shop.example".into()),
+            ..Default::default()
+        };
+        let quiet = quiet.insert(&world.db).await.unwrap();
+        let unwanted = campaign::ActiveModel {
+            advertiser_id: Set(quiet.id),
+            name: Set("Unwanted".into()),
+            status: Set(CampaignStatus::Running),
+            priority: Set(0),
+            ends_at: Set(Some(at("16T09:00:00"))),
+            ..Default::default()
+        };
+        let unwanted = unwanted.insert(&world.db).await.unwrap();
+
+        let options = world.options("http://admin.example").await;
+        let (app, _) = App::start(options).await.unwrap();
+        let news = maintenance::run_if_due(&app, at("16T10:00:05")).await.unwrap().unwrap();
+        // Before the emails are written.
+        campaign::Entity::delete_by_id(deleted.id).exec(&world.db).await.unwrap();
+        let mailer = Mailer::stub("https://admin.example");
+        news.send(&world.db, &mailer).await.unwrap();
+        assert_eq!(recipients(&mailer.sent().await), [""; 0]);
+        let row = campaign::Entity::find_by_id(unwanted.id).one(&world.db).await.unwrap();
+        assert_eq!(row.unwrap().status, CampaignStatus::Expired);
+    });
+}
+
+#[test]
+fn an_email_that_cannot_be_sent_is_logged_and_the_report_tried_again() {
+    run(async |world| {
+        configure(&world).await;
+        let agency = world.agency().await;
+        let mut manager: manager::ActiveModel = agency.manager.clone().into();
+        manager.email = Set("kim at agency.example".into());
+        manager.update(&world.db).await.unwrap();
+        change_advertiser(&world, &agency, |row| {
+            row.contact = Set("Alex".into());
+            row.report = Set(true);
+            row.report_interval = Set(1);
+        })
+        .await;
+        let campaign = world.campaign(&agency, 0).await;
+        let banner = world.html_banner(&campaign, "ad").await;
+        impressions(&world, "16T08:00:00", banner.id, 10).await;
+
+        let mailer = Mailer::stub("https://admin.example");
+        for time in ["17T00:00:05", "18T00:00:05"] {
+            maintenance::run(&world.db, &mailer, at(time)).await.unwrap();
+        }
+        assert!(mailer.sent().await.is_empty());
+        let log = event_log::Entity::find().order_by_asc(event_log::Column::Id);
+        let log = log.all(&world.db).await.unwrap();
+        let found: Vec<_> = log
+            .iter()
+            .map(|row| (row.kind.as_str(), row.object_id, row.details.as_str()))
+            .collect();
+        let details =
+            "Advertiser report: Advertiser\nAlex <alex@shop.example>\n\nMissing domain or user";
+        let failed = ("mail_failed", Some(agency.advertiser.id), details);
+        assert_eq!(found, [failed, failed]);
+        let row = advertiser::Entity::find_by_id(agency.advertiser.id).one(&world.db).await;
+        assert_eq!(row.unwrap().unwrap().report_last_date, None, "tried again the next day");
+    });
+}
+
+#[test]
+fn people_without_names_are_greeted_as_sir_or_madam() {
+    run(async |world| {
+        // Neither a name nor a company to sign with.
+        let mut settings = Settings::load(&world.db).await.unwrap();
+        settings.email.from_address = "ads@server.example".into();
+        settings.email.use_manager_details = false;
+        settings.save(&world.db).await.unwrap();
+        let agency = world.agency().await;
+        change_advertiser(&world, &agency, |row| {
+            row.name = Set("\n".into());
+            row.contact = Set(String::new());
+            row.email = Set(String::new());
+            row.report_status_changes = Set(true);
+        })
+        .await;
+        add_person(&world, agency.advertiser.account_id, "", "robin@shop.example").await;
+        let campaign = world.campaign(&agency, 0).await;
+        change_campaign(&world, &campaign, |row| {
+            row.status = Set(CampaignStatus::Awaiting);
+            row.starts_at = Set(Some(at("16T10:00:00")));
+        })
+        .await;
+        let banner = world.html_banner(&campaign, "ad").await;
+
+        let mailer = Mailer::stub("https://admin.example");
+        maintenance::run(&world.db, &mailer, at("16T10:00:05")).await.unwrap();
+        let sent = mailer.sent().await;
+        assert_eq!(recipients(&sent), ["robin@shop.example"], "nobody without an address");
+        let text = format!(
+            "Dear Sir/Madam,\n\nYour campaign shown below has been activated because\nthe \
+             campaign activation date has been reached.\n\nCampaign [id{campaign}] Campaign\n\
+             https://admin.example/statistics/campaigns/{campaign}\n{RULE}\n\n Banner  \
+             [id{banner}] Banner\n  linked to: https://shop.example/landing\n\n\n",
+            campaign = campaign.id,
+            banner = banner.id,
+        );
+        assert_eq!(plain(&sent[0].1), text);
     });
 }

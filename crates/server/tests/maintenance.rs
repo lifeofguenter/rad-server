@@ -3,19 +3,25 @@
 mod common;
 
 use chrono::{DateTime, Duration, Utc};
-use common::{Agency, World, run};
+use common::{Agency, World, eventually, run};
+use redis::AsyncCommands;
 use reoxide_entity::enums::*;
 use reoxide_entity::{
     account_preference, ad_stat, banner, banner_zone, campaign, conversion, conversion_value,
-    event_log, maintenance_run, priority_history, rule_set, tracker, tracker_variable, zone,
+    event_log, maintenance_run, priority_history, rule_set, setting, tracker, tracker_variable,
+    upload, zone,
 };
+use reoxide_server::app::App;
 use reoxide_server::counter::{Event, Key};
 use reoxide_server::mail::Mailer;
 use reoxide_server::maintenance;
 use reoxide_server::settings::Settings;
+use reoxide_server::storage::{Storage, StorageOptions};
 use rust_decimal::Decimal;
+use sea_orm::sea_query::{Expr, Func, Query};
 use sea_orm::{
-    ActiveModelTrait, ActiveValue::Set, EntityTrait, IntoActiveModel, PaginatorTrait, QueryOrder,
+    ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, EntityTrait, IntoActiveModel,
+    ModelTrait, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, TransactionTrait,
 };
 use serde_json::json;
 use uuid::Uuid;
@@ -673,5 +679,495 @@ fn new_rules_in_a_set_make_the_past_useless() {
         maintenance::run(&world.db, &Mailer::default(), at("01:00:10")).await.unwrap();
         assert_eq!(link_priority(&world, &with_set, &zone).await.1, 1.0);
         assert!(link_priority(&world, &without, &zone).await.1 > 1.5);
+    });
+}
+
+#[test]
+fn targets_are_spread_over_the_time_until_the_end() {
+    run(async |world| {
+        let agency = world.agency().await;
+        let (whole, half) = (world.zone(&agency).await, world.zone(&agency).await);
+        for hour in 1..=168 {
+            let start = at("00:00:00") - Duration::hours(hour);
+            for zone in [&whole, &half] {
+                stat(&world, start, (0, zone.id), (40, 0)).await;
+            }
+        }
+        // All of its total by the end of the day.
+        let total = world.campaign(&agency, 5).await;
+        let total = update(&world, &total, |row| {
+            row.target_impressions = Set(Some(240));
+            row.ends_at = Set(Some(at("23:59:59")));
+        });
+        let total = world.html_banner(&total.await, "ad").await;
+        // A day's worth, but the campaign ends at noon.
+        let daily = world.campaign(&agency, 5).await;
+        let daily = update(&world, &daily, |row| {
+            row.daily_impressions = Set(Some(240));
+            row.ends_at = Set(Some(at("11:59:59")));
+        });
+        let daily = world.html_banner(&daily.await, "ad").await;
+        world.link(&total, &whole).await;
+        world.link(&daily, &half).await;
+        maintenance::run(&world.db, &Mailer::default(), at("00:00:10")).await.unwrap();
+        let in_24_hours = link_priority(&world, &total, &whole).await;
+        assert_eq!(in_24_hours, (0.25, 1.0), "10 of 40 an hour");
+        let in_12_hours = link_priority(&world, &daily, &half).await;
+        assert_eq!(in_12_hours, (0.5, 1.0), "20 of 40 an hour");
+    });
+}
+
+#[test]
+fn a_campaign_with_enough_clicks_is_judged_by_its_own_click_rate() {
+    run(async |world| {
+        let agency = world.agency().await;
+        let zone = world.zone(&agency).await;
+        let campaign = world.campaign(&agency, 5).await;
+        let campaign = update(&world, &campaign, |row| row.daily_clicks = Set(Some(10))).await;
+        let banner = world.html_banner(&campaign, "ad").await;
+        world.link(&banner, &zone).await;
+        for hour in 1..=168 {
+            stat(&world, at("00:00:00") - Duration::hours(hour), (0, zone.id), (400, 0)).await;
+        }
+        // Yesterday, on another website: one click in a hundred impressions, and no sales.
+        stat(&world, at("08:00:00") - Duration::days(1), (banner.id, 999), (10_000, 100)).await;
+        maintenance::run(&world.db, &Mailer::default(), at("00:00:10")).await.unwrap();
+        // 10 clicks need 1,000 impressions today, 42 of the 400 in this hour. By the default rate
+        // of one click in 200 it would be twice as many.
+        assert_eq!(link_priority(&world, &banner, &zone).await, (42.0 / 400.0, 1.0));
+    });
+}
+
+#[test]
+fn a_missed_run_still_makes_up_for_what_the_last_priorities_delivered() {
+    run(async |world| {
+        let agency = world.agency().await;
+        let zone = world.zone(&agency).await;
+        let (_, banner) = contract(&world, &agency, 5).await;
+        let (other, other_banner) = contract(&world, &agency, 5).await;
+        for linked in [&banner, &other_banner] {
+            world.link(linked, &zone).await;
+        }
+        for hour in 1..=168 {
+            stat(&world, at("00:00:00") - Duration::hours(hour), (0, zone.id), (40, 0)).await;
+        }
+        maintenance::run(&world.db, &Mailer::default(), at("00:00:10")).await.unwrap();
+        assert_eq!(link_priority(&world, &banner, &zone).await, (0.25, 1.0));
+
+        // It got 5 of its 10. Then there was no run for an hour, and the other one was paused.
+        stat(&world, at("00:00:00"), (banner.id, zone.id), (5, 0)).await;
+        stat(&world, at("00:00:00"), (other_banner.id, zone.id), (10, 0)).await;
+        stat(&world, at("00:00:00"), (0, zone.id), (25, 0)).await;
+        stat(&world, at("01:00:00"), (0, zone.id), (40, 0)).await;
+        update(&world, &other, |row| row.status = Set(CampaignStatus::Paused)).await;
+        maintenance::run(&world.db, &Mailer::default(), at("02:00:10")).await.unwrap();
+        // 235 are left for 22 hours: 11 of 40 an hour, asked for twice as often as half came.
+        assert_eq!(link_priority(&world, &banner, &zone).await, (11.0 / 40.0, 2.0));
+        assert_eq!(link_priority(&world, &other_banner, &zone).await, (0.0, 1.0));
+    });
+}
+
+#[test]
+fn priorities_stored_after_their_interval_still_say_what_was_asked() {
+    run(async |world| {
+        let agency = world.agency().await;
+        let zone = world.zone(&agency).await;
+        let (_, banner) = contract(&world, &agency, 5).await;
+        world.link(&banner, &zone).await;
+        for hour in 1..=168 {
+            stat(&world, at("00:00:00") - Duration::hours(hour), (0, zone.id), (40, 0)).await;
+        }
+        stat(&world, at("00:00:00"), (banner.id, zone.id), (5, 0)).await;
+        stat(&world, at("00:00:00"), (0, zone.id), (35, 0)).await;
+        // Written when the interval was over, so they were never in use.
+        let late = priority_history::ActiveModel {
+            interval_start: Set(at("00:00:00")),
+            banner_id: Set(banner.id),
+            zone_id: Set(zone.id),
+            required: Set(20.0),
+            requested: Set(20.0),
+            to_be_delivered: Set(true),
+            priority: Set(0.5),
+            factor: Set(1.0),
+            factor_limited: Set(false),
+            traffic_fraction: Set(None),
+            created_at: Set(at("01:00:00")),
+            ..Default::default()
+        };
+        late.insert(&world.db).await.unwrap();
+        maintenance::run(&world.db, &Mailer::default(), at("01:00:10")).await.unwrap();
+        // 235 are left for 23 hours: 10 of 40 an hour, asked for 4 times as often as 5 of 20 came.
+        assert_eq!(link_priority(&world, &banner, &zone).await, (0.25, 4.0));
+    });
+}
+
+async fn sale_tracker(world: &World, agency: &Agency) -> tracker::Model {
+    let tracker = tracker::ActiveModel {
+        advertiser_id: Set(agency.advertiser.id),
+        name: Set("Sale".into()),
+        status: Set(ConversionStatus::Approved),
+        kind: Set(TrackerKind::Sale),
+        variable_method: Set(VariableMethod::Js),
+        ..Default::default()
+    };
+    tracker.insert(&world.db).await.unwrap()
+}
+
+async fn variable(
+    world: &World,
+    tracker: &tracker::Model,
+    name: &str,
+    change: impl FnOnce(&mut tracker_variable::ActiveModel),
+) -> i64 {
+    let mut row = tracker_variable::ActiveModel {
+        tracker_id: Set(tracker.id),
+        name: Set(name.into()),
+        data_type: Set(VariableType::Numeric),
+        ..Default::default()
+    };
+    change(&mut row);
+    row.insert(&world.db).await.unwrap().id
+}
+
+/// An approved conversion after a click in zone 1.
+async fn convert(
+    world: &World,
+    tracker: &tracker::Model,
+    banner: &banner::Model,
+    time: &str,
+    values: &[(i64, &str)],
+) -> i64 {
+    let row = conversion::ActiveModel {
+        key: Set(Uuid::now_v7()),
+        tracker_id: Set(tracker.id),
+        campaign_id: Set(banner.campaign_id),
+        banner_id: Set(banner.id),
+        zone_id: Set(1),
+        converted_at: Set(at(time)),
+        action_at: Set(at(time)),
+        action: Set(ConversionAction::Click),
+        window_seconds: Set(86400),
+        status: Set(ConversionStatus::Approved),
+        ..Default::default()
+    };
+    let id = row.insert(&world.db).await.unwrap().id;
+    for (variable_id, value) in values {
+        let row = conversion_value::ActiveModel {
+            conversion_id: Set(id),
+            variable_id: Set(*variable_id),
+            value: Set((*value).into()),
+        };
+        conversion_value::Entity::insert(row).exec_without_returning(&world.db).await.unwrap();
+    }
+    id
+}
+
+async fn conversion_of(world: &World, id: i64) -> conversion::Model {
+    conversion::Entity::find_by_id(id).one(&world.db).await.unwrap().unwrap()
+}
+
+async fn stats_of(world: &World, banner: &banner::Model) -> ad_stat::Model {
+    let rows = ad_stat::Entity::find().filter(ad_stat::Column::BannerId.eq(banner.id));
+    rows.one(&world.db).await.unwrap().unwrap()
+}
+
+#[test]
+fn a_conversion_the_statistics_cannot_take_waits_and_the_others_are_counted() {
+    run(async |world| {
+        let agency = world.agency().await;
+        let campaign = world.campaign(&agency, 0).await;
+        let (full, other) =
+            (world.html_banner(&campaign, "ad").await, world.html_banner(&campaign, "ad").await);
+        let tracker = sale_tracker(&world, &agency).await;
+        let items = variable(&world, &tracker, "items", |row| {
+            row.purpose = Set(Some(VariablePurpose::NumItems));
+        });
+        let items = items.await;
+        // The statistics of the first banner have no room for a single item more.
+        let row = ad_stat::ActiveModel {
+            interval_start: Set(at("09:00:00")),
+            campaign_id: Set(campaign.id),
+            banner_id: Set(full.id),
+            zone_id: Set(1),
+            items: Set(i64::MAX),
+            ..Default::default()
+        };
+        ad_stat::Entity::insert(row).exec_without_returning(&world.db).await.unwrap();
+        let stuck = convert(&world, &tracker, &full, "09:05:00", &[(items, "1")]).await;
+        let counted = convert(&world, &tracker, &other, "09:06:00", &[(items, "2")]).await;
+        for time in ["10:00:05", "11:00:05"] {
+            maintenance::run(&world.db, &Mailer::default(), at(time)).await.unwrap();
+        }
+        let stuck = conversion_of(&world, stuck).await;
+        assert_eq!((stuck.processed, stuck.counted), (false, false), "tried again every time");
+        let counted = conversion_of(&world, counted).await;
+        assert_eq!((counted.processed, counted.counted, counted.counted_items), (true, true, 2));
+        let (full, other) = (stats_of(&world, &full).await, stats_of(&world, &other).await);
+        assert_eq!((full.conversions, full.items), (0, i64::MAX));
+        assert_eq!((other.conversions, other.items), (1, 2));
+    });
+}
+
+#[test]
+fn maintenance_stops_at_data_it_cannot_read_and_goes_on_once_it_can() {
+    run(async |world| {
+        let agency = world.agency().await;
+        let campaign = world.campaign(&agency, 0).await;
+        let banner = world.html_banner(&campaign, "ad").await;
+        let tracker = sale_tracker(&world, &agency).await;
+        let value = variable(&world, &tracker, "value", |row| {
+            row.purpose = Set(Some(VariablePurpose::BasketValue));
+        });
+        let value = value.await;
+        let id = convert(&world, &tracker, &banner, "09:05:00", &[(value, "5")]).await;
+        // A kind of variable that this version does not know, as if written by a newer one.
+        let unknown = tracker_variable::Entity::update_many()
+            .col_expr(tracker_variable::Column::DataType, Expr::value("colour"))
+            .filter(tracker_variable::Column::Id.eq(value));
+        unknown.exec(&world.db).await.unwrap();
+        let error = maintenance::run(&world.db, &Mailer::default(), at("10:00:05")).await;
+        let error = format!("{:#}", error.unwrap_err());
+        let runs = maintenance_run::Entity::find().all(&world.db).await.unwrap();
+        let found: Vec<_> =
+            runs.iter().map(|run| (run.kind, run.error.as_str(), run.updated_to)).collect();
+        assert_eq!(found, [(MaintenanceKind::Statistics, error.as_str(), None)]);
+        assert!(error.contains("colour"), "{error}");
+        assert!(!conversion_of(&world, id).await.processed);
+
+        let known = tracker_variable::ActiveModel {
+            id: Set(value),
+            data_type: Set(VariableType::Numeric),
+            ..Default::default()
+        };
+        known.update(&world.db).await.unwrap();
+        maintenance::run(&world.db, &Mailer::default(), at("10:00:10")).await.unwrap();
+        let counted = conversion_of(&world, id).await;
+        assert_eq!((counted.processed, counted.counted), (true, true));
+        assert_eq!(stats_of(&world, &banner).await.basket_value, Decimal::from(5));
+    });
+}
+
+#[test]
+fn conversions_without_a_unique_value_are_no_duplicates() {
+    run(async |world| {
+        let agency = world.agency().await;
+        let campaign = world.campaign(&agency, 0).await;
+        let banner = world.html_banner(&campaign, "ad").await;
+        let tracker = sale_tracker(&world, &agency).await;
+        let order = variable(&world, &tracker, "order", |row| {
+            row.is_unique = Set(true);
+            row.unique_window = Set(3600);
+        });
+        let order = order.await;
+        // Neither sent an order, as Revive does not keep empty values either.
+        let first = convert(&world, &tracker, &banner, "09:05:00", &[]).await;
+        let second = convert(&world, &tracker, &banner, "09:06:00", &[]).await;
+        let third = convert(&world, &tracker, &banner, "09:07:00", &[(order, "A1")]).await;
+        maintenance::run(&world.db, &Mailer::default(), at("10:00:05")).await.unwrap();
+        for id in [first, second, third] {
+            let row = conversion_of(&world, id).await;
+            assert_eq!((row.status, row.counted), (ConversionStatus::Approved, true), "{id}");
+        }
+        assert_eq!(stats_of(&world, &banner).await.conversions, 3);
+    });
+}
+
+/// What Postgres says each connection is doing, to see when one waits for a lock.
+mod activity {
+    use sea_orm::entity::prelude::*;
+
+    #[sea_orm::model]
+    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+    #[sea_orm(table_name = "pg_stat_activity")]
+    pub struct Model {
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub pid: i32,
+        pub datname: Option<String>,
+        pub wait_event_type: Option<String>,
+    }
+
+    impl ActiveModelBehavior for ActiveModel {}
+}
+
+/// Waits until something in the database of the test waits for a lock that the test holds.
+async fn waits_for_lock(world: &World) {
+    let database = world.database_url.rsplit('/').next().unwrap().to_owned();
+    eventually(async || {
+        let waiting = activity::Entity::find()
+            .filter(activity::Column::Datname.eq(database.as_str()))
+            .filter(activity::Column::WaitEventType.eq("Lock"))
+            .one(&world.db)
+            .await
+            .unwrap();
+        waiting.map(|_| ())
+    })
+    .await;
+}
+
+#[test]
+fn a_conversion_deleted_while_it_is_judged_is_left_alone() {
+    run(async |world| {
+        let agency = world.agency().await;
+        let campaign = world.campaign(&agency, 0).await;
+        let banner = world.html_banner(&campaign, "ad").await;
+        let tracker = sale_tracker(&world, &agency).await;
+        let id = convert(&world, &tracker, &banner, "09:05:00", &[]).await;
+        // Somebody deletes it, and is not done yet when maintenance gets to it.
+        let deleting = world.db.begin().await.unwrap();
+        let row = conversion::Entity::find_by_id(id).lock_exclusive().one(&deleting).await;
+        row.unwrap().unwrap().delete(&deleting).await.unwrap();
+        let db = world.db.clone();
+        let judging = tokio::spawn(async move {
+            maintenance::conversions::process(&db, &Settings::default(), at("10:00:00")).await
+        });
+        waits_for_lock(&world).await;
+        deleting.commit().await.unwrap();
+        judging.await.unwrap().unwrap();
+        assert_eq!(conversion::Entity::find().count(&world.db).await.unwrap(), 0);
+        assert_eq!(ad_stat::Entity::find().count(&world.db).await.unwrap(), 0, "not counted");
+    });
+}
+
+#[test]
+fn a_target_of_zero_is_no_target() {
+    run(async |world| {
+        let agency = world.agency().await;
+        let campaign = world.campaign(&agency, 0).await;
+        let campaign = update(&world, &campaign, |row| {
+            row.target_impressions = Set(Some(0));
+            row.target_clicks = Set(Some(-1));
+            row.ends_at = Set(Some(at("23:00:00")));
+        });
+        let campaign = campaign.await;
+        let banner = world.html_banner(&campaign, "ad").await;
+        stat(&world, at("09:00:00"), (banner.id, 1), (40, 2)).await;
+        maintenance::run(&world.db, &Mailer::default(), at("10:00:10")).await.unwrap();
+        assert_eq!(status(&world, &campaign).await, CampaignStatus::Running);
+    });
+}
+
+#[test]
+fn a_campaign_that_has_reached_its_target_does_not_start() {
+    run(async |world| {
+        let agency = world.agency().await;
+        let campaign = world.campaign(&agency, 0).await;
+        let campaign = update(&world, &campaign, |row| {
+            row.status = Set(CampaignStatus::Awaiting);
+            row.starts_at = Set(Some(at("10:00:00")));
+            row.target_impressions = Set(Some(100));
+        });
+        let campaign = campaign.await;
+        let banner = world.html_banner(&campaign, "ad").await;
+        // Delivered before, while it was running.
+        stat(&world, at("08:00:00"), (banner.id, 1), (100, 0)).await;
+        maintenance::run(&world.db, &Mailer::default(), at("10:00:10")).await.unwrap();
+        assert_eq!(status(&world, &campaign).await, CampaignStatus::Awaiting);
+        assert_eq!(event_log::Entity::find().count(&world.db).await.unwrap(), 0);
+    });
+}
+
+#[test]
+fn a_campaign_paused_while_maintenance_stops_it_stays_paused() {
+    run(async |world| {
+        let agency = world.agency().await;
+        let campaign = world.campaign(&agency, 0).await;
+        let ended = update(&world, &campaign, |row| row.ends_at = Set(Some(at("09:00:00"))));
+        let campaign = ended.await;
+        // Somebody pauses it, and is not done yet when maintenance gets to it.
+        let pausing = world.db.begin().await.unwrap();
+        let row = campaign::Entity::find_by_id(campaign.id).lock_exclusive().one(&pausing).await;
+        let mut row = row.unwrap().unwrap().into_active_model();
+        row.status = Set(CampaignStatus::Paused);
+        row.update(&pausing).await.unwrap();
+        let db = world.db.clone();
+        let stopping =
+            tokio::spawn(async move { maintenance::campaigns::update(&db, at("10:00:10")).await });
+        waits_for_lock(&world).await;
+        pausing.commit().await.unwrap();
+        stopping.await.unwrap().unwrap();
+        assert_eq!(status(&world, &campaign).await, CampaignStatus::Paused);
+        assert_eq!(event_log::Entity::find().count(&world.db).await.unwrap(), 0, "nobody is told");
+    });
+}
+
+#[test]
+fn a_file_that_is_uploaded_again_while_it_is_deleted_stays() {
+    run(async |world| {
+        let path = "image-of-two-days-ago.png";
+        let old = upload::ActiveModel {
+            path: Set(path.into()),
+            unused_since: Set(Some(Utc::now() - Duration::days(2))),
+        };
+        upload::Entity::insert(old).exec_without_returning(&world.db).await.unwrap();
+        // Nothing can be deleted there, so the cleanup only works if it leaves the file alone.
+        let nowhere = StorageOptions {
+            s3_bucket: "none".into(),
+            s3_endpoint: Some("http://127.0.0.1:1".into()),
+            s3_access_key_id: Some("x".into()),
+            s3_secret_access_key: Some("x".into()),
+        };
+        let storage = Storage::new(&nowhere).unwrap();
+        // Somebody uploads it again and has not saved yet when the cleanup gets to it.
+        let uploading = world.db.begin().await.unwrap();
+        let row = upload::Entity::find_by_id(path).lock_exclusive().one(&uploading).await;
+        let mut row = row.unwrap().unwrap().into_active_model();
+        row.unused_since = Set(Some(Utc::now()));
+        row.update(&uploading).await.unwrap();
+        let db = world.db.clone();
+        let cleaning = tokio::spawn(async move {
+            maintenance::delete_unused_files(&db, &storage, Utc::now()).await
+        });
+        waits_for_lock(&world).await;
+        uploading.commit().await.unwrap();
+        cleaning.await.unwrap().unwrap();
+        assert_eq!(upload::Entity::find().count(&world.db).await.unwrap(), 1);
+    });
+}
+
+/// Held by whoever does maintenance, as `maintenance::try_lock` takes it.
+async fn hold_maintenance_lock(world: &World) -> sea_orm::DatabaseTransaction {
+    let held = world.db.begin().await.unwrap();
+    let lock = Func::cust("pg_try_advisory_xact_lock").arg(7_265_110_i64);
+    let query = Query::select().expr_as(lock, "locked").to_owned();
+    let row = held.query_one(&query).await.unwrap().unwrap();
+    assert!(row.try_get::<bool>("", "locked").unwrap());
+    held
+}
+
+#[test]
+fn priorities_are_worked_out_when_asked_for_and_by_one_server_at_a_time() {
+    run(async |world| {
+        let options = world.options("http://127.0.0.1").await;
+        let (app, _) = App::start(options).await.unwrap();
+        let now = at("10:30:00");
+        assert!(!maintenance::priorities_if_requested(&app, now).await.unwrap(), "not asked");
+        app.request_priorities().await;
+        let other_server = hold_maintenance_lock(&world).await;
+        assert!(!maintenance::priorities_if_requested(&app, now).await.unwrap(), "busy");
+        let requested: bool = world.redis.clone().exists("priorities:requested").await.unwrap();
+        assert!(requested, "still asked for");
+        other_server.commit().await.unwrap();
+        assert!(maintenance::priorities_if_requested(&app, now).await.unwrap());
+        let requested: bool = world.redis.clone().exists("priorities:requested").await.unwrap();
+        assert!(!requested);
+    });
+}
+
+#[test]
+fn priorities_that_cannot_be_worked_out_are_asked_for_again() {
+    run(async |world| {
+        let options = world.options("http://127.0.0.1").await;
+        let (app, _) = App::start(options).await.unwrap();
+        let broken = setting::ActiveModel {
+            name: Set("priority".into()),
+            value: Set(json!({ "interval_minutes": "an hour" })),
+        };
+        setting::Entity::insert(broken).exec_without_returning(&world.db).await.unwrap();
+        app.request_priorities().await;
+        let error = maintenance::priorities_if_requested(&app, at("10:30:00")).await.unwrap_err();
+        let expected = "invalid settings: invalid type: string \"an hour\", expected u32";
+        assert!(error.to_string().contains(expected), "{error}");
+        let requested: bool = world.redis.clone().exists("priorities:requested").await.unwrap();
+        assert!(requested);
     });
 }

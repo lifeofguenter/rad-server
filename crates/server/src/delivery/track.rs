@@ -201,8 +201,14 @@ pub async fn click(
 
 fn is_repeated(visitor: &Visitor, ad: &Ad) -> bool {
     let block = i64::from(visitor.snapshot.settings.logging.click_block_seconds);
-    let last = visitor.cookies.state.counted_clicks.get(&ad.id);
-    block > 0 && last.is_some_and(|last| visitor.now.timestamp() < last + block)
+    let last = visitor.cookies.state.counted_clicks.get(&ad.id).copied();
+    is_blocked(last, block, visitor.now.timestamp())
+}
+
+/// Whether a click at `now` is within `block` seconds of the last one that was counted, the last
+/// second included, as in Revive's `MAX_Delivery_log_isClickBlocked`.
+fn is_blocked(last: Option<i64>, block: i64, now: i64) -> bool {
+    block > 0 && last.is_some_and(|last| now <= last + block)
 }
 
 /// Where the ad itself leads. Nobody signed what this request says, so it may fill in the rest of
@@ -477,6 +483,14 @@ pub async fn conversion_values(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_click_is_blocked_until_the_whole_period_has_passed() {
+        let at = |after: i64| is_blocked(Some(1000), 60, 1000 + after);
+        assert_eq!([at(59), at(60), at(61)], [true, true, false]);
+        assert!(!is_blocked(Some(1000), 0, 1000), "without a period nothing is blocked");
+        assert!(!is_blocked(None, 60, 1000), "nothing was counted yet");
+    }
 
     #[test]
     fn values_are_cleaned_by_type() {

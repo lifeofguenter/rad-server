@@ -364,3 +364,29 @@ fn copies_of_websites_keep_their_zones() {
         server.stop(&world).await;
     });
 }
+
+#[test]
+fn ads_by_ecpm_are_tried_after_contracts_and_before_the_rest() {
+    run(async |world: World| {
+        world.postpone_maintenance().await;
+        let agency = world.agency().await;
+        world.user(agency.manager.account_id, "anna", &[]).await;
+        let zone = world.zone(&agency).await;
+        for (priority, name) in [(0, "Remnant"), (-2, "By eCPM"), (-1, "Override")] {
+            let mut campaign = world.campaign(&agency, priority).await.into_active_model();
+            campaign.revenue = Set(Some(Decimal::ONE));
+            campaign.revenue_type = Set(Some(RevenueType::Cpm));
+            let campaign = campaign.update(&world.db).await.unwrap();
+            let mut banner = world.html_banner(&campaign, name).await.into_active_model();
+            banner.name = Set(name.into());
+            let banner = banner.update(&world.db).await.unwrap();
+            world.link(&banner, &zone).await;
+        }
+        let server = world.serve().await;
+        let client = Client::login(&server, "anna").await;
+        let rows = client.get(&format!("/zones/{}/probabilities", zone.id)).await.ok();
+        assert_eq!(column(&rows, "name"), ["Override", "By eCPM", "Remnant"]);
+        assert_eq!(column(&rows, "priority"), [-1, -2, 0]);
+        server.stop(&world).await;
+    });
+}

@@ -83,7 +83,12 @@ export async function download(path: string): Promise<void> {
   const response = await send("GET", path);
   const disposition = response.headers.get("Content-Disposition") ?? "";
   const link = document.createElement("a");
-  link.href = URL.createObjectURL(await response.blob());
+  try {
+    link.href = URL.createObjectURL(await response.blob());
+  } catch {
+    // The connection broke off, or the browser has no room for the file.
+    throw new ApiError(0, { message: "The file could not be saved", fields: {} });
+  }
   link.download = /filename="([^"]+)"/.exec(disposition)?.[1] ?? "download";
   link.click();
   setTimeout(() => URL.revokeObjectURL(link.href), 60_000);

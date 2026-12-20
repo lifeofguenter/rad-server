@@ -543,14 +543,31 @@ mod tests {
         let companion = Companion { width: 300, height: 250, html: "<b>Hi</b>".into() };
         let ad = Entry { overlay: Some(overlay), companion: Some(companion), ..entry(&video) };
         let found = read(&document(&[ad], Version::V3));
-        assert!(
-            !found.iter().any(|(path, _)| path.contains("Linear/") || path.contains("MediaFiles"))
-        );
+        assert!(!found.iter().any(|(path, _)| path.contains("Linear/")));
+        assert!(!found.iter().any(|(path, _)| path.contains("MediaFiles")));
         let image = "NonLinear[width=600][height=40]/StaticResource[creativeType=image/png]";
         assert_eq!(value(&found, image), "https://ads.example/o.png");
         assert_eq!(value(&found, "NonLinearClickThrough"), "https://ads.example/click");
         assert_eq!(value(&found, "Tracking[event=creativeView]"), "https://ads.example/start");
         assert_eq!(value(&found, "Companion[width=300][height=250]/HTMLResource"), "<b>Hi</b>");
+    }
+
+    #[test]
+    fn overlays_on_a_video_are_tracked_with_the_video() {
+        let video = video();
+        let overlay = OverlayMarkup {
+            width: 600,
+            height: 40,
+            resource: Resource::Html("<b>Hi</b>".into()),
+            click_url: None,
+        };
+        let ad = Entry { overlay: Some(overlay), click_url: None, ..entry(&video) };
+        let found = read(&document(&[ad], Version::V3));
+        assert_eq!(value(&found, "NonLinear[width=600][height=40]/HTMLResource"), "<b>Hi</b>");
+        assert_eq!(value(&found, "Tracking[event=start]"), "https://ads.example/start");
+        assert!(!found.iter().any(|(path, _)| path.contains("NonLinearAds/TrackingEvents")));
+        assert!(!found.iter().any(|(path, _)| path.contains("Clicks")));
+        assert!(!found.iter().any(|(path, _)| path.contains("NonLinearClickThrough")));
     }
 
     #[test]
@@ -577,7 +594,29 @@ mod tests {
 
     #[test]
     fn text_overlays_are_escaped() {
-        let html = Overlay::text_html("<script>", "a & b", "Buy");
-        assert!(html.contains("&lt;script&gt;") && html.contains("a &amp; b"));
+        assert_eq!(
+            Overlay::text_html("<script>", "a & b", "Buy"),
+            "<div style=\"font-family:arial,sans-serif;text-align:center\">\
+             <strong>&lt;script&gt;</strong> <span>a &amp; b</span> <strong>Buy</strong></div>"
+        );
+    }
+
+    #[test]
+    fn ads_without_event_urls_have_no_tracking_events() {
+        let video = video();
+        let ad = Entry { event_urls: Vec::new(), ..entry(&video) };
+        let found = read(&document(&[ad], Version::V3));
+        assert!(!found.iter().any(|(path, _)| path.contains("TrackingEvents")));
+        assert_eq!(value(&found, "VideoClicks/ClickThrough"), "https://ads.example/click");
+    }
+
+    #[test]
+    fn players_close_overlays_and_linear_ads_by_different_names() {
+        let stop = event("stop", Some("closeLinear"), Some("close"), Version::V2);
+        let listed = PLAYER_EVENTS.iter().find(|event| event.name == stop.name).unwrap();
+        assert_eq!(
+            (listed.linear, listed.overlay, listed.since),
+            (stop.linear, stop.overlay, stop.since)
+        );
     }
 }

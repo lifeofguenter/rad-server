@@ -510,6 +510,124 @@ mod tests {
     }
 
     #[test]
+    fn the_text_of_an_image_ad_is_shown_below_it_when_asked() {
+        let params = HashMap::new();
+        let mut image = ad(Creative::Image(ImageSource::Url("https://cdn.example/a.png".into())));
+        image.body = "Buy <now>".into();
+        let quiet = Placement { with_beacon: false, ..placement(&params) };
+        let with_text = Placement { with_text: true, ..quiet };
+        let result = render(&image, &with_text);
+        let link = format!(
+            "<a href='{}' target='_blank' rel='noopener nofollow'>",
+            html(&result.click_url)
+        );
+        let alt = html(&image.alt);
+        assert_eq!(
+            result.html,
+            format!(
+                "{link}<img src='https://cdn.example/a.png' width='468' height='60' alt='{alt}' \
+                 title='{alt}' border='0' /></a><br />{link}Buy &lt;now&gt;</a>"
+            )
+        );
+        assert!(!render(&image, &quiet).html.contains("<br />"), "only when asked");
+        image.body.clear();
+        assert!(!render(&image, &with_text).html.contains("<br />"), "nothing to show");
+    }
+
+    #[test]
+    fn destinations_that_refer_to_the_click_url_are_left_alone() {
+        let params = HashMap::new();
+        let signer = Signer::new(b"secret");
+        let renderer = Renderer { endpoints: ENDPOINTS, signer: &signer };
+        let mut text = ad(Creative::Text);
+        text.click_url = "https://shop.example/?z={zoneid}&back={clickurl_enc}".into();
+        let destination = renderer.destination(&text, &placement(&params));
+        assert_eq!(destination, "https://shop.example/?z={zoneid}&back={clickurl_enc}");
+    }
+
+    #[test]
+    fn unknown_forms_of_url_macros_stay_untouched() {
+        let params = HashMap::new();
+        let code = "{clickurl_raw} {logurl_js}";
+        assert_eq!(html_of(code, &placement(&params)), code);
+    }
+
+    #[test]
+    fn destinations_in_html_without_a_scheme_use_https() {
+        let params = HashMap::new();
+        let destination = |code: &str| {
+            let output = html_of(code, &placement(&params));
+            let url = output.strip_prefix("<a href='").unwrap().strip_suffix("'>").unwrap();
+            query(&html_escape::decode_html_entities(url))["u"].clone()
+        };
+        assert_eq!(
+            destination("<a href='{clickurl}//other.example/a'>"),
+            "https://other.example/a"
+        );
+        assert_eq!(
+            destination("<a href='{clickurl}%2F%2Fother.example%2Fb'>"),
+            "https://other.example/b"
+        );
+    }
+
+    #[test]
+    fn players_and_empty_tags_get_signed_addresses() {
+        let params = HashMap::new();
+        let signer = Signer::new(b"secret");
+        let renderer = Renderer { endpoints: ENDPOINTS, signer: &signer };
+        let place = Placement { log_clicks: false, ..placement(&params) };
+        let claim = |purpose| Claim { purpose, ad_id: 5, zone_id: 9, issued_at: 1_800_000_000 };
+
+        let event = renderer.event_url(5, "midpoint", &place);
+        assert!(
+            event.starts_with("https://ads.example/d/event?e=midpoint&b=5&z=9&t=1800000000&s=")
+        );
+        let signature = &query(&event)["s"];
+        let video = claim(Purpose::Video { event: "midpoint" });
+        assert!(signer.verify(&video, signature, 0, 1_800_000_000));
+
+        let destination = Some("https://other.example/");
+        let click = query(&renderer.click_url(&ad(Creative::Text), &place, destination));
+        assert_eq!((click["log"].as_str(), click["u"].as_str()), ("no", "https://other.example/"));
+        let click_claim = claim(Purpose::Click { destination });
+        assert!(signer.verify(&click_claim, &click["s"], 0, 1_800_000_000));
+
+        let blank = renderer.blank_beacon(&place);
+        assert_eq!(blank, beacon(&renderer.log_url(0, &place), "r4nd0m"));
+        assert!(blank.contains("/d/view?b=0&amp;z=9"));
+    }
+
+    #[test]
+    fn videos_render_nothing_and_html5_counts_only_with_a_beacon() {
+        let params = HashMap::new();
+        let quiet = Placement { with_beacon: false, ..placement(&params) };
+        let video = Creative::Video {
+            video: Box::default(),
+            video_file: String::new(),
+            file: String::new(),
+            html: String::new(),
+        };
+        assert_eq!(render(&ad(video), &quiet).html, "");
+        let html5 = render(&ad(Creative::Html5("dir".into())), &quiet).html;
+        assert!(html5.starts_with("<iframe id='h5-r4nd0m'"), "{html5}");
+        assert!(html5.ends_with("</iframe>"), "{html5}");
+    }
+
+    #[test]
+    fn values_in_destinations_are_encoded() {
+        let params = HashMap::new();
+        let signer = Signer::new(b"secret");
+        let renderer = Renderer { endpoints: ENDPOINTS, signer: &signer };
+        let place =
+            Placement { target: "_top", referrer: "https://a.example/?b=c", ..placement(&params) };
+        let url = "https://x.example/?t={target}&r={referer}&n={random}";
+        assert_eq!(
+            renderer.expand_url(&ad(Creative::Text), &place, url),
+            "https://x.example/?t=_top&r=https%3A%2F%2Fa.example%2F%3Fb%3Dc&n=r4nd0m"
+        );
+    }
+
+    #[test]
     fn ads_without_a_destination_are_not_linked() {
         let params = HashMap::new();
         let mut text = ad(Creative::Text);

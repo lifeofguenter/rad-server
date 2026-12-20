@@ -470,7 +470,7 @@ mod tests {
             write(&mut CookieWriter { headers: &mut headers, config: &config, secure: true });
             for header in headers.get_all(SET_COOKIE) {
                 let cookie = Cookie::parse(header.to_str().unwrap()).unwrap();
-                assert!(cookie.http_only().unwrap() && cookie.secure().unwrap());
+                assert_eq!((cookie.http_only(), cookie.secure()), (Some(true), Some(true)));
                 if cookie.max_age() == Some(Duration::ZERO) {
                     self.0.shift_remove(cookie.name());
                 } else {
@@ -554,7 +554,8 @@ mod tests {
         browser.answer(|cookies| cookies.state(&viewer));
         let kept = browser.read().state;
         assert_eq!((kept.ads.total.get(&7), kept.ads.session.get(&7)), (Some(&1), Some(&1)));
-        assert!(!kept.zones.total.contains_key(&1) && kept.zones.total.contains_key(&400));
+        let zones = &kept.zones.total;
+        assert_eq!((zones.contains_key(&1), zones.contains_key(&400)), (false, true));
     }
 
     #[test]
@@ -582,7 +583,7 @@ mod tests {
         let kept = browser.read().state;
         assert_eq!(kept.clicks, IndexMap::from([(5, Action { at: NOW, zone_id: 2 })]));
         for seen in [&kept.ads, &kept.campaigns, &kept.zones] {
-            assert!(seen.last.contains_key(&500) && seen.total.contains_key(&500));
+            assert_eq!((seen.last.contains_key(&500), seen.total.contains_key(&500)), (true, true));
         }
     }
 
@@ -645,7 +646,7 @@ mod tests {
         browser.answer(|cookies| cookies.state(&viewer));
         assert!(browser.0.values().all(|value| value.len() <= Cookies::default().max_size));
         let total = browser.read().state.ads.total;
-        assert!(total.contains_key(&1000) && !total.contains_key(&1));
+        assert_eq!((total.contains_key(&1000), total.contains_key(&1)), (true, false));
     }
 
     #[test]
@@ -665,6 +666,134 @@ mod tests {
         assert_eq!(state.ads.total, IndexMap::from([(1, 3)]));
         assert_eq!(state.views, IndexMap::from([(7, Action { at: 100, zone_id: 9 })]));
         assert!(state.counted_clicks.is_empty());
+    }
+
+    #[test]
+    fn entries_of_unknown_kinds_are_ignored() {
+        let mut browser = Browser::default();
+        for (name, value) in [
+            ("reoxide_sa", "x1_1.a2_3"),
+            ("reoxide_rx", "x1_5.b4_100"),
+            ("reoxide_d1", "X1_0.X2_1.b5_200"),
+            ("reoxide_e1", "x1_0.x2_1"),
+        ] {
+            browser.0.insert(name.into(), value.into());
+        }
+        let state = browser.read().state;
+        let expected = State {
+            ads: Seen { session: IndexMap::from([(2, 3)]), ..Seen::default() },
+            counted_clicks: IndexMap::from([(4, 100), (5, 200)]),
+            ..State::default()
+        };
+        assert_eq!(state, expected);
+    }
+
+    #[test]
+    fn viewers_get_an_id_of_their_own_if_the_settings_say_so() {
+        let mut browser = Browser::default();
+        let first = browser.read();
+        browser.answer(|cookies| cookies.identify(&first, true));
+        let id = browser.0[ID].clone();
+        assert_eq!(id.len(), 32);
+        assert!(id.bytes().all(|byte| byte.is_ascii_hexdigit()), "{id}");
+        // A viewer who has one keeps it.
+        let known = browser.read();
+        browser.answer(|cookies| cookies.identify(&known, true));
+        assert_eq!(browser.0[ID], id);
+    }
+
+    /// An ad without caps, whose campaign has a tracker if there is a window for views.
+    fn ad(id: i64, view_window: u32) -> Ad {
+        Ad {
+            id,
+            campaign_id: id * 10,
+            advertiser_id: 1,
+            active: true,
+            ends_at: None,
+            creative: reoxide_core::model::Creative::Text,
+            format: String::new(),
+            keywords: String::new(),
+            width: 0,
+            height: 0,
+            click_url: String::new(),
+            target: String::new(),
+            alt: String::new(),
+            body: String::new(),
+            prepend: String::new(),
+            append: String::new(),
+            iframe_friendly: true,
+            targeting: Default::default(),
+            cap: CapRule::default(),
+            campaign_cap: CapRule::default(),
+            show_capped_without_cookie: false,
+            companion: false,
+            one_campaign_per_page: false,
+            view_window,
+            click_window: 0,
+        }
+    }
+
+    #[test]
+    fn a_click_that_is_counted_once_per_period_is_remembered() {
+        let mut browser = Browser::default();
+        let click = Change::click(&ad(5, 0), 9, 60, NOW);
+        assert_eq!(click.recent, [Entry::new('b', 5, NOW)], "no window for conversions");
+        browser.answer(|cookies| cookies.change(&click));
+        let merged = browser.read();
+        assert_eq!(merged.state.counted_clicks, IndexMap::from([(5, NOW)]));
+        browser.answer(|cookies| cookies.state(&merged));
+        assert_eq!(browser.0.get("reoxide_rb").map(String::as_str), Some("b5_1800000000"));
+    }
+
+    #[test]
+    fn views_are_remembered_for_conversions_only_with_a_window() {
+        let state = State::default();
+        assert_eq!(Change::view(&state, &ad(5, 0), None, NOW), Change::default());
+        let view = Change::view(&state, &ad(5, 60), None, NOW);
+        assert_eq!(view.recent, [Entry { zone_id: Some(0), ..Entry::new('v', 5, NOW) }]);
+        let mut browser = Browser::default();
+        browser.answer(|cookies| cookies.change(&view));
+        let views = browser.read().state.views;
+        assert_eq!(views, IndexMap::from([(5, Action { at: NOW, zone_id: 0 })]));
+    }
+
+    fn written(
+        config: &Cookies,
+        secure: bool,
+        write: impl FnOnce(&mut CookieWriter),
+    ) -> Vec<String> {
+        let mut headers = HeaderMap::new();
+        write(&mut CookieWriter { headers: &mut headers, config, secure });
+        let values = headers.get_all(SET_COOKIE).iter();
+        values.map(|value| value.to_str().unwrap().to_owned()).collect()
+    }
+
+    #[test]
+    fn nothing_is_written_if_cookies_are_turned_off() {
+        let off = Cookies { enabled: false, ..Cookies::default() };
+        let viewer = Browser::default().read();
+        let mut change = Change::default();
+        change.recent.push(Entry::new('b', 5, NOW));
+        let found = written(&off, true, |cookies| {
+            cookies.identify(&viewer, false);
+            cookies.change(&change);
+            cookies.image("a1", 5, 9);
+        });
+        assert_eq!(found, Vec::<String>::new());
+    }
+
+    #[test]
+    fn cookies_can_be_shared_with_other_hosts_of_a_domain() {
+        let shared = Cookies { domain: "ads.example".into(), ..Cookies::default() };
+        let found = written(&shared, false, |cookies| cookies.image("a1", 5, 9));
+        assert_eq!(found, ["reoxide_n_a1=5_9; HttpOnly; Path=/; Domain=ads.example"]);
+    }
+
+    #[test]
+    fn a_cookie_that_cannot_be_a_header_is_left_out() {
+        let broken = Cookies { domain: "exämple.se".into(), ..Cookies::default() };
+        let found = written(&broken, true, |cookies| cookies.image("a1", 5, 9));
+        assert_eq!(found, Vec::<String>::new());
     }
 
     proptest! {

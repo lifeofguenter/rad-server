@@ -453,6 +453,50 @@ mod tests {
     }
 
     #[test]
+    fn folders_and_files_beside_the_page_are_left_out() {
+        let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let options = zip::write::SimpleFileOptions::default();
+        zip.add_directory("ad/", options).unwrap();
+        for (name, content) in [("ad/index.html", PAGE), ("other/note.txt", "x")] {
+            zip.start_file(name, options).unwrap();
+            zip.write_all(content.as_bytes()).unwrap();
+        }
+        let upload = html5(zip.finish().unwrap().into_inner()).unwrap();
+        assert_eq!(paths(&upload), ["index.html"]);
+    }
+
+    #[test]
+    fn pages_without_a_click_tag_stay_as_they_are() {
+        let page = "<html><head><title>Ad</title></head><body>Hi</body></html>";
+        assert_eq!(with_click_tag(page), page);
+        assert_eq!(with_click_tag("<body>no head</body>"), "<body>no head</body>");
+        let upload = html5(archive(&[("index.html", page.as_bytes())])).unwrap();
+        assert_eq!(upload.files[0].content, page.as_bytes());
+        assert_eq!(upload.size, None);
+    }
+
+    #[test]
+    fn sizes_of_nothing_are_no_sizes() {
+        let page = "<meta name=\"ad.size\" content=\"width=0,height=250\">";
+        assert_eq!(page_size(page), None);
+    }
+
+    #[test]
+    fn files_beyond_the_limits_are_refused() {
+        let error = image(vec![0; MAX_IMAGE + 1]).unwrap_err();
+        assert_eq!(error, "The image exceeds the allowed size");
+        let error = html5(vec![0; MAX_ARCHIVE + 1]).unwrap_err();
+        assert_eq!(error, "The HTML5 ZIP archive exceeds the allowed size");
+    }
+
+    #[test]
+    fn images_without_a_size_are_damaged() {
+        // The signature of a PNG and nothing after it.
+        let error = image(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec()).unwrap_err();
+        assert_eq!(error, "The image is damaged");
+    }
+
+    #[test]
     fn sizes_are_found_in_pages_of_common_tools() {
         let animate = "<head><meta name=\"authoring-tool\" content=\"Adobe_Animate_CC\"></head>\
             <canvas id=\"canvas\" height=\"600\" width=\"300\"></canvas>";

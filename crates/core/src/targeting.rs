@@ -1251,6 +1251,17 @@ mod tests {
         assert!(!hit("none_of", &[1, 2], "b"));
     }
 
+    #[test]
+    fn rules_name_the_sets_they_refer_to() {
+        let rules: Vec<Rule> = serde_json::from_value(json!([
+            {"logical": "and", "type": "rule_set", "op": "any_of", "ids": [4, 2]},
+            source("is", "a", "or"),
+        ]))
+        .unwrap();
+        assert_eq!(rules[0].rule_sets(), [4, 2]);
+        assert_eq!(rules[1].rule_sets(), [] as [i64; 0]);
+    }
+
     /// Without the set, nobody knows who the ad is for.
     #[test]
     fn rules_need_the_sets_they_refer_to() {
@@ -1258,6 +1269,102 @@ mod tests {
             let rule = json!({"type": "rule_set", "op": op, "ids": [9]});
             assert!(error(rule).to_string().contains('9'), "{op}");
         }
+    }
+
+    #[test]
+    fn empty_lists_are_no_restriction() {
+        let facts = Facts {
+            now: "2026-12-19T10:00:00Z".parse().unwrap(),
+            language: "en".into(),
+            ..page("https://www.example.com/")
+        };
+        let rules = [
+            json!({"type": "language", "op": "any_of", "values": [" "]}),
+            json!({"type": "hour", "op": "any_of", "values": [], "timezone": "UTC"}),
+            json!({"type": "day", "op": "any_of", "values": [], "timezone": "UTC"}),
+            json!({"type": "hostname", "op": "any_of", "values": []}),
+            json!({"type": "rule_set", "op": "none_of", "ids": []}),
+        ];
+        for rule in rules {
+            assert!(check(rule.clone(), &facts), "{rule}");
+            assert!(check(rule.clone(), &Facts::default()), "unknown: {rule}");
+        }
+        let no_sets =
+            targeting(json!([{"logical": "and", "type": "rule_set", "op": "none_of", "ids": []}]));
+        assert!(no_sets.open_at("2026-12-19T10:00:00Z".parse().unwrap()));
+        assert!(!no_sets.has_schedule());
+
+        let any = |op: &str| {
+            let facts = Facts { ip: Some("192.0.2.1".parse().unwrap()), ..Default::default() };
+            check(json!({"type": "ip", "op": op, "value": " "}), &facts)
+        };
+        assert_eq!((any("within"), any("outside")), (true, false));
+    }
+
+    #[test]
+    fn page_addresses_compare_as_text() {
+        let rule = json!({"type": "page_url", "op": "contains", "value": "/sports/"});
+        assert!(check(rule.clone(), &page("https://news.example/sports/1")));
+        assert!(!check(rule, &page("https://news.example/arts/1")));
+    }
+
+    #[test]
+    fn areas_need_finite_bounds() {
+        let rule = Rule {
+            logical: Logical::And,
+            condition: Condition::LatLong {
+                op: AreaOp::Within,
+                south: f64::NAN,
+                north: 69.0,
+                west: 11.0,
+                east: f64::INFINITY,
+            },
+        };
+        assert_eq!(Targeting::new(&[rule], |_| None).unwrap_err(), RuleError::Area);
+    }
+
+    #[test]
+    fn places_without_a_known_country_never_match() {
+        let facts =
+            Facts { geo: Geo { city: "Paris".into(), ..Default::default() }, ..Default::default() };
+        for op in ["any_of", "none_of"] {
+            let rule = json!({"type": "city", "op": op, "country": "", "values": ["Lyon"]});
+            assert!(!check(rule, &facts), "{op}");
+        }
+    }
+
+    #[test]
+    fn versions_of_any_browser_can_be_compared() {
+        let facts = |version: &str| Facts {
+            browser: "Firefox".into(),
+            browser_version: version.into(),
+            ..Default::default()
+        };
+        let rule =
+            json!({"type": "browser", "name": "", "op": "greater_or_equal", "version": "100"});
+        assert!(check(rule.clone(), &facts("120.0")));
+        assert!(!check(rule, &facts("99.9")));
+    }
+
+    #[test]
+    fn only_windows_versions_go_by_name() {
+        let facts = |os: &str, version: &str| Facts {
+            os: os.into(),
+            os_version: version.into(),
+            ..Default::default()
+        };
+        let rule = |os: &str, version: &str| json!({"type": "os", "name": os, "op": "equal", "version": version});
+        assert!(check(rule("macOS", "10"), &facts("macOS", "10.15")));
+        assert!(!check(rule("macOS", "10"), &facts("macOS", "11.2")));
+        assert!(check(rule("Windows", "6.1"), &facts("Windows", "6.1")), "an NT version as is");
+    }
+
+    #[test]
+    fn hostname_lists_accept_addresses() {
+        let rule =
+            json!({"type": "hostname", "op": "any_of", "values": ["https://WWW.example.com/a"]});
+        assert!(check(rule.clone(), &page("http://www.example.com/b")));
+        assert!(!check(rule, &page("http://example.com/b")));
     }
 
     #[test]

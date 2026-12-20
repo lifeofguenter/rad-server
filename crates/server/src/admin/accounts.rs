@@ -1121,3 +1121,28 @@ pub async fn reset_second_factor_of(db: &DatabaseConnection, username: &str) -> 
     factors::reset(&transaction, user.id).await?;
     Ok(transaction.commit().await?)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn usernames_are_short_and_begin_and_end_with_a_letter_or_digit() {
+        assert!(is_username("anna.b-c_d"));
+        assert!(is_username(&"a".repeat(64)));
+        assert!(!is_username(&"a".repeat(65)));
+        assert!(!is_username(".anna"));
+        assert!(!is_username("anna-"));
+        assert!(!is_username("a"));
+        assert!(!is_username("an na"));
+    }
+
+    #[test]
+    fn email_addresses_fit_into_a_mail_header() {
+        assert!(optional_email("").is_ok());
+        assert!(optional_email("anna@example.com").is_ok());
+        let long = format!("{}@example.com", "a".repeat(250));
+        assert!(optional_email(&long).is_err());
+        assert!(optional_email("anna").is_err());
+    }
+}
