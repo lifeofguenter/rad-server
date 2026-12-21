@@ -36,6 +36,9 @@ export default defineConfig({
     include: ["src/**/*.test.{ts,tsx}"],
     setupFiles: ["src/test/setup.ts"],
     restoreMocks: true,
+    // Only stops a test that hangs. Under coverage on a busy CI machine the longest take a few
+    // seconds, so the default of five made them fail now and then.
+    testTimeout: 30_000,
     // Only measured with --coverage.
     coverage: {
       include: ["src/**/*.{ts,tsx}"],

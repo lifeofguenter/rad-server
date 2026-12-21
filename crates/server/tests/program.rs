@@ -284,6 +284,22 @@ fn a_forgotten_second_factor_is_set_up_again() {
     });
 }
 
+#[tokio::test]
+async fn the_health_check_fails_when_the_server_does_not_answer_well() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    let failing = axum::Router::new().route(
+        "/healthz",
+        axum::routing::get(async || axum::http::StatusCode::SERVICE_UNAVAILABLE),
+    );
+    tokio::spawn(axum::serve(listener, failing).into_future());
+    let folder = tempfile::tempdir().unwrap();
+    let (code, _, error) =
+        finish(program(folder.path()).args(["healthcheck", "--listen", &address])).await;
+    assert_eq!(code, Some(1));
+    assert!(error.contains("503 Service Unavailable"), "{error}");
+}
+
 #[test]
 fn the_server_starts_and_stops_cleanly() {
     run(async |world| {
@@ -294,11 +310,14 @@ fn the_server_starts_and_stops_cleanly() {
         serve.args(["--s3-bucket", "none", "--secret", SECRET]);
         let running = Running::start(&mut serve);
         let address = running.address("ready").await;
-        let health = reqwest::get(format!("http://{address}/health")).await.unwrap();
+        let health = reqwest::get(format!("http://{address}/healthz")).await.unwrap();
         assert_eq!(
             health.json::<Value>().await.unwrap(),
             json!({ "redis": true, "database": true })
         );
+        let (code, _, error) =
+            finish(program(folder.path()).args(["healthcheck", "--listen", &address])).await;
+        assert_eq!(code, Some(0), "{error}");
         let status = running.stop("-TERM").await;
         assert!(status.success(), "{status}");
     });
@@ -328,6 +347,9 @@ fn the_sample_page_starts_and_stops_cleanly() {
         for zone in ["<h2>Leaderboard</h2>", "<h2>Medium rectangle</h2>"] {
             assert!(page.contains(zone), "{page}");
         }
+        let (code, _, error) =
+            finish(program(folder.path()).args(["healthcheck", "--listen", &address])).await;
+        assert_eq!(code, Some(0), "{error}");
         let status = running.stop("-INT").await;
         assert!(status.success(), "{status}");
         let sample =

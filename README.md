@@ -22,7 +22,7 @@ on the page at <http://localhost:8094>.
 
 ## Develop
 
-Needs Rust, Node.js 24 and Docker.
+Needs Rust, Node.js 26 and Docker.
 
 ```sh
 cp .env.example .env

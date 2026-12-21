@@ -149,7 +149,7 @@ describe("adding a user", () => {
     expect(await dialog.findByRole("button", { name: "adam (Adam)" })).toBeVisible();
     await user.click(dialog.getByRole("button", { name: "adele" }));
     // Somebody without a name is known by the username.
-    expect(dialog.getByText("adele", { selector: "p" })).toBeVisible();
+    expect(await dialog.findByText("adele", { selector: "p" })).toBeVisible();
     expect(dialog.queryByRole("button", { name: "adam (Adam)" })).not.toBeInTheDocument();
     const username = dialog.getByRole("textbox", { name: "Username" });
     await user.clear(username);
@@ -279,12 +279,9 @@ describe("a user of the account", () => {
     await user.click((await actions(user, "adam")).getByRole("menuitem", { name: "Reset second factor" }));
     await reply(user, "Reset");
     expect(await screen.findByText("Second factor reset")).toBeVisible();
-    await waitFor(async () =>
-      expect((await actions(user, "adam")).getByRole("menuitem", { name: "Reset second factor" })).toHaveAttribute(
-        "aria-disabled",
-        "true",
-      ),
-    );
+    // The open menu follows the list once it has been loaded again.
+    const reset = (await actions(user, "adam")).getByRole("menuitem", { name: "Reset second factor" });
+    await waitFor(() => expect(reset).toHaveAttribute("aria-disabled", "true"));
     await user.click(screen.getByRole("menuitem", { name: "Remove" }));
     await reply(user, "Remove");
     expect(await screen.findByText("User removed")).toBeVisible();

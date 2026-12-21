@@ -20,6 +20,7 @@ use tokio_util::sync::CancellationToken;
 use crate::admin::error::Error;
 use crate::admin::{accounts, links, tags, uploads};
 use crate::app::App;
+use crate::http;
 use crate::options::Options;
 
 /// Its row among the settings has the id of the website. It stays when the sample is deleted, so
@@ -150,7 +151,8 @@ pub async fn create(app: &App) -> anyhow::Result<i64> {
 }
 
 pub fn router(app: Arc<App>, website: i64) -> Router {
-    Router::new().route("/", get(page)).with_state((app, website))
+    let health = Router::new().route(http::HEALTH, get(http::health)).with_state(app.clone());
+    Router::new().route("/", get(page)).with_state((app, website)).merge(health)
 }
 
 /// All zones of the website, so whatever is added in the admin can be tried here too.

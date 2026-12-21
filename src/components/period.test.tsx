@@ -116,9 +116,12 @@ describe("the period of a page", () => {
     await waitFor(() => expect(daysAsked(sent)).toBe("/statistics?from=2026-11-02&by=advertiser"));
     expect(address(router)).toEqual({ period: "specific", from: "2026-11-02" });
     expect(period.getByRole("button", { name: "From 2 Nov 2026" })).toHaveAttribute("aria-pressed", "true");
-    expect(screen.getByRole("link", { name: "Alpine Outfitters" })).toHaveAttribute(
-      "href",
-      "/statistics/advertisers/1?period=specific&from=2026-11-02",
+    // The link comes with the answer for the new period.
+    await waitFor(() =>
+      expect(screen.getByRole("link", { name: "Alpine Outfitters" })).toHaveAttribute(
+        "href",
+        "/statistics/advertisers/1?period=specific&from=2026-11-02",
+      ),
     );
 
     await user.clear(screen.getByRole("textbox", { name: "From" }));

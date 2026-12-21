@@ -1123,7 +1123,9 @@ describe("statistics", () => {
     const period = within(screen.getByRole("group", { name: "Period" }));
     expect(period.getByRole("button", { name: "Last month" })).toHaveAttribute("aria-pressed", "true");
     const { from, to } = periodOf("last_month", today(MANAGER.preferences.timezone), 0);
-    expect(sent.at(-1)?.path).toBe(`/statistics?from=${from}&to=${to}&by=website`);
+    // The period before, for comparison, may be asked for before or after it.
+    const asked = () => sent.map(({ path }) => path);
+    await waitFor(() => expect(asked()).toContain(`/statistics?from=${from}&to=${to}&by=website`));
   });
 
   test("both days of a period can be chosen one after the other", async () => {

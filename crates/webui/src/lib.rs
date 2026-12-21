@@ -40,3 +40,17 @@ pub fn file(path: &str) -> Option<Asset> {
 pub fn page() -> Option<Asset> {
     Files::get(PAGE).map(|file| asset(PAGE, file))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_files_of_the_interface_are_served() {
+        assert!(file("missing.js").is_none());
+        // Keeps the folder in git, and is not part of the interface.
+        assert!(file(".gitkeep").is_none());
+        assert!(file("../Cargo.toml").is_none(), "outside the folder");
+        assert!(file(PAGE).is_none(), "only as the page");
+    }
+}

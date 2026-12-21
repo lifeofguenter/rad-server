@@ -2,6 +2,8 @@
 
 mod common;
 
+use std::collections::BTreeMap;
+
 use common::{Server, World, browser, eventually, run};
 use reoxide_entity::enums::*;
 use reoxide_entity::{ad_stat, banner, campaign, rule_set, zone};
@@ -27,15 +29,17 @@ async fn text(server: &Server, client: &Client, path: &str) -> String {
     server.get(client, path).await.text().await.unwrap()
 }
 
-/// Banner, zone, requests, impressions and clicks.
+/// Banner, zone, requests, impressions and clicks, whichever operation interval they fell into: one
+/// can end between two requests of a test.
 async fn stats(world: &World) -> Vec<(i64, i64, i64, i64, i64)> {
-    let rows = ad_stat::Entity::find().all(&world.db).await.unwrap();
-    let mut rows: Vec<_> = rows
-        .iter()
-        .map(|r| (r.banner_id, r.zone_id, r.requests, r.impressions, r.clicks))
-        .collect();
-    rows.sort_unstable();
-    rows
+    let mut totals = BTreeMap::<_, (i64, i64, i64)>::new();
+    for row in ad_stat::Entity::find().all(&world.db).await.unwrap() {
+        let total = totals.entry((row.banner_id, row.zone_id)).or_default();
+        *total = (total.0 + row.requests, total.1 + row.impressions, total.2 + row.clicks);
+    }
+    let rows = totals.into_iter();
+    rows.map(|((banner, zone), (requests, views, clicks))| (banner, zone, requests, views, clicks))
+        .collect()
 }
 
 async fn settings(world: &World, change: impl FnOnce(&mut Settings)) {

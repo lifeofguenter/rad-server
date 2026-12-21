@@ -189,7 +189,8 @@ fn maintenance_that_fails_is_tried_again_and_an_account_from_the_start_at_once()
             Some(found.problem).filter(|problem| !problem.is_empty())
         });
         assert_eq!(problem.await, "MaxMind does not accept this account ID and license key");
-        assert!(logged("there is no GeoIP database yet"));
+        // Logged once the look has let go of its lock, a moment after the problem is stored.
+        eventually(async || logged("there is no GeoIP database yet").then_some(())).await;
         soon(async || logged("maintenance failed and will be repeated").then_some(())).await;
         assert_eq!(maintenance_run::Entity::find().count(&world.db).await.unwrap(), 0);
 
@@ -345,7 +346,7 @@ fn health_answers_at_once_while_the_databases_do_not() {
         let app = app(&world, |options| options.redis_url = format!("redis://127.0.0.1:{port}"));
         let app = app.await;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}/health", listener.local_addr().unwrap());
+        let url = format!("http://{}/healthz", listener.local_addr().unwrap());
         let router = reoxide_server::http::router(app.clone());
         let service = router.into_make_service_with_connect_info::<SocketAddr>();
         tokio::spawn(axum::serve(listener, service).into_future());
@@ -595,7 +596,7 @@ fn a_server_that_may_not_write_to_redis_keeps_running_and_says_so() {
             options.store_interval = 1;
         });
         let server = server.await;
-        let health = server.get(&browser(), "/health").await.json::<serde_json::Value>().await;
+        let health = server.get(&browser(), "/healthz").await.json::<serde_json::Value>().await;
         assert_eq!(health.unwrap(), json!({ "redis": true, "database": true }));
         let app = app(&world, |options| options.redis_url = reader.clone()).await;
         app.publish_change().await;

@@ -131,7 +131,7 @@ describe("second factor", () => {
     await user.type(await screen.findByLabelText("Code of the authenticator app"), "111111");
     await user.click(screen.getByRole("button", { name: "Log in" }));
     expect(await screen.findByText("This took too long. Please log in again")).toBeVisible();
-    expect(screen.getByLabelText("Username")).toBeVisible();
+    expect(await screen.findByLabelText("Username")).toBeVisible();
   });
 
   test("the first login sets up an app and shows the recovery codes before anything else", async () => {

@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use common::{World, eventually, run, waiting_for_locks};
+use futures_util::FutureExt;
 use redis::AsyncCommands;
 use redis::aio::{ConnectionManager, ConnectionManagerConfig};
 use reoxide_entity::enums::{
@@ -225,10 +226,8 @@ fn answers_that_got_lost_do_not_count_twice() {
         container.pause().await.unwrap();
         counter.count([key(Event::Impression, 1)]).await;
         counter.count([key(Event::Click, 1)]).await;
-        // Who has nothing to count does not wait for others.
-        let started = std::time::Instant::now();
-        counter.count([]).await;
-        assert!(started.elapsed() < std::time::Duration::from_millis(100));
+        let nothing = counter.count([]).now_or_never();
+        assert!(nothing.is_some(), "who has nothing to count does not wait for others");
         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
         container.unpause().await.unwrap();
         counter.close();

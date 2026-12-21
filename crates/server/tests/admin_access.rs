@@ -1152,7 +1152,7 @@ fn the_first_setup_says_which_service_does_not_answer() {
         let server = server.await;
         let link = format!("{}/setup/", server.url);
         let code: String = {
-            let log = common::LOG.lock();
+            let log = server.log();
             let (_, rest) = log.split_once(&link).unwrap();
             rest.chars().take_while(char::is_ascii_hexdigit).collect()
         };

@@ -1,6 +1,6 @@
 //! Puts the parts of the server together and runs it.
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -26,15 +26,19 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long the end of the server waits for open requests, such as an upload. What follows must
 /// still fit into the time that is left before the server is killed, often 10 or 30 seconds.
 const SHUTDOWN_PATIENCE: Duration = Duration::from_secs(5);
-/// How long `/health` waits for each database. Ads are served without them.
+/// Tells whether the server answers, and whether its databases do.
+pub const HEALTH: &str = "/healthz";
+/// How long `/healthz` waits for each database. Ads are served without them.
 const HEALTH_PATIENCE: Duration = Duration::from_secs(1);
+/// How long the health check of a container waits for the server.
+const CHECK_PATIENCE: Duration = Duration::from_secs(5);
 /// Nothing here belongs into a search engine, and crawlers should neither see nor click ads.
 const ROBOTS: &str = "User-agent: *\nDisallow: /\n";
 
 pub fn router(app: Arc<App>) -> Router {
     let roles = &app.options.roles;
     let mut router =
-        Router::new().route("/health", get(health)).route("/robots.txt", get(async || ROBOTS));
+        Router::new().route(HEALTH, get(health)).route("/robots.txt", get(async || ROBOTS));
     if roles.contains(&Role::Delivery) {
         let timeout =
             TimeoutLayer::with_status_code(StatusCode::SERVICE_UNAVAILABLE, REQUEST_TIMEOUT);
@@ -60,7 +64,7 @@ async fn not_for_admin_host(State(app): State<Arc<App>>, request: Request, next:
 
 /// Ads are served from memory, so a server stays healthy while a database is away. The answer
 /// still says so, without waiting long for a database that does not answer.
-async fn health(State(app): State<Arc<App>>) -> Json<Value> {
+pub(crate) async fn health(State(app): State<Arc<App>>) -> Json<Value> {
     let mut redis = app.redis.clone();
     let (redis, database) = tokio::join!(
         answers(async move { redis.ping::<String>().await.is_ok() }),
@@ -72,6 +76,26 @@ async fn health(State(app): State<Arc<App>>) -> Json<Value> {
 /// Whether a check succeeds in time.
 async fn answers(check: impl Future<Output = bool>) -> bool {
     tokio::time::timeout(HEALTH_PATIENCE, check).await.unwrap_or(false)
+}
+
+/// Fails unless the server that listens on `listen` answers on this computer. The image has no
+/// shell and no curl, so its health check runs this. Ads are served while the databases are away,
+/// so only the server has to answer.
+pub async fn check_health(listen: SocketAddr) -> anyhow::Result<()> {
+    let url = format!("http://{}{HEALTH}", on_this_computer(listen));
+    let client = reqwest::Client::builder().timeout(CHECK_PATIENCE).build()?;
+    client.get(url).send().await?.error_for_status()?;
+    Ok(())
+}
+
+/// Where a server that listens on all addresses is reached from the same computer.
+fn on_this_computer(listen: SocketAddr) -> SocketAddr {
+    let ip = match listen.ip() {
+        IpAddr::V4(ip) if ip.is_unspecified() => Ipv4Addr::LOCALHOST.into(),
+        IpAddr::V6(ip) if ip.is_unspecified() => Ipv6Addr::LOCALHOST.into(),
+        ip => ip,
+    };
+    SocketAddr::new(ip, listen.port())
 }
 
 /// Runs until `stop` is cancelled, then finishes open requests for a few seconds and stores all
@@ -133,5 +157,18 @@ async fn drain(app: Arc<App>, stop: CancellationToken) {
         if let Err(error) = app.store_counts().await {
             tracing::error!(%error, "statistics are stored later");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_server_on_all_addresses_is_checked_on_this_computer() {
+        let address = |text: &str| text.parse::<SocketAddr>().unwrap();
+        assert_eq!(on_this_computer(address("0.0.0.0:8080")), address("127.0.0.1:8080"));
+        assert_eq!(on_this_computer(address("[::]:8080")), address("[::1]:8080"));
+        assert_eq!(on_this_computer(address("10.0.0.5:8080")), address("10.0.0.5:8080"));
     }
 }

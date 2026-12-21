@@ -1,7 +1,9 @@
+use std::net::SocketAddr;
+
 use clap::{Parser, Subcommand};
 use reoxide_migration::{Migrator, MigratorTrait};
 use reoxide_server::admin::accounts;
-use reoxide_server::options::Options;
+use reoxide_server::options::{DEFAULT_LISTEN, Options};
 use reoxide_server::{http, sample};
 use sea_orm::{Database, TransactionTrait};
 use tokio::signal::unix::{SignalKind, signal};
@@ -27,6 +29,12 @@ enum Command {
     Serve(Box<Options>),
     /// Add a sample campaign and website once, and serve a page with its ads. For trying the server.
     Sample(Box<Options>),
+    /// Fail unless the server or sample page on this computer answers. For a container's health
+    /// check.
+    Healthcheck {
+        #[arg(long, env = "LISTEN", default_value = DEFAULT_LISTEN)]
+        listen: SocketAddr,
+    },
     /// Bring the database schema up to date.
     Migrate {
         #[arg(long, env = "DATABASE_URL", hide_env_values = true)]
@@ -68,6 +76,7 @@ async fn main() -> anyhow::Result<()> {
             tokio::spawn(stop_on_signal(stop.clone()));
             sample::serve(*options, stop).await
         }
+        Command::Healthcheck { listen } => http::check_health(listen).await,
         Command::Migrate { database_url } => {
             let db = Database::connect(database_url).await?;
             Ok(Migrator::up(&db, None).await?)

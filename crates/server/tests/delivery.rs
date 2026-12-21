@@ -2,7 +2,9 @@
 
 mod common;
 
-use common::{Server, World, browser, run};
+use std::collections::BTreeMap;
+
+use common::{Server, World, browser, eventually, run};
 use reoxide_entity::enums::*;
 use reoxide_entity::{
     account_preference, ad_stat, banner, campaign, campaign_tracker, conversion, conversion_value,
@@ -30,12 +32,18 @@ async fn view(server: &Server, client: &Client, html: &str) {
     assert_eq!(response.headers()["content-type"], "image/gif");
 }
 
+/// Banner, zone, impressions and clicks, whichever operation interval they fell into: one can end
+/// between two requests of a test.
 async fn totals(world: &World) -> Vec<(i64, i64, i64, i64)> {
-    let rows = ad_stat::Entity::find().all(&world.db).await.unwrap();
-    let mut rows: Vec<_> =
-        rows.iter().map(|r| (r.banner_id, r.zone_id, r.impressions, r.clicks)).collect();
-    rows.sort_unstable();
-    rows
+    let mut totals = BTreeMap::<_, (i64, i64)>::new();
+    for row in ad_stat::Entity::find().all(&world.db).await.unwrap() {
+        let total = totals.entry((row.banner_id, row.zone_id)).or_default();
+        *total = (total.0 + row.impressions, total.1 + row.clicks);
+    }
+    totals
+        .into_iter()
+        .map(|((banner, zone), (views, clicks))| (banner, zone, views, clicks))
+        .collect()
 }
 
 struct Scene {
@@ -174,12 +182,11 @@ fn ads_that_stopped_are_neither_counted_nor_followed() {
             .await
             .unwrap();
         // The server picks up changes on its own.
-        let mut left = 100;
-        while ads(&server, &client, &zone.id.to_string()).await["reoxide-0-0"]["width"] != 0 {
-            left -= 1;
-            assert!(left > 0, "the change never arrived");
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        }
+        eventually(async || {
+            let shown = ads(&server, &client, &zone.id.to_string()).await;
+            (shown["reoxide-0-0"]["width"] == 0).then_some(())
+        })
+        .await;
         view(&server, &client, &html).await;
         let click = client.get(address(&html, &format!("{}/d/click", server.url)));
         assert_eq!(click.send().await.unwrap().status(), StatusCode::NOT_FOUND);

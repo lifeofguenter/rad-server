@@ -124,7 +124,7 @@ describe("advanced reports", () => {
     await user.click(screen.getByRole("button", { name: "Campaign" }));
     const list = within(await screen.findByRole("listbox"));
     // Campaigns are listed by their advertiser, and there is no report of all of them.
-    expect(list.getByRole("group", { name: "Alpine Outfitters" })).toBeVisible();
+    expect(await list.findByRole("group", { name: "Alpine Outfitters" })).toBeVisible();
     expect(list.getByRole("group", { name: "Bike World" })).toBeVisible();
     expect(list.getAllByRole("option").map(({ textContent }) => textContent)).toEqual(["Winter jackets", "Summer shirts"]);
     await user.click(list.getByRole("option", { name: "Summer shirts" }));

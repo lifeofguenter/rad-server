@@ -2,22 +2,24 @@
 
 mod common;
 
-use common::{Client, LOG, PASSWORD, Server, World, eventually, password_of, run};
+use common::{Client, PASSWORD, Server, World, eventually, password_of, run, waiting_for_locks};
 use redis::AsyncCommands;
 use reoxide_entity::enums::{AccountKind, ZoneKind};
 use reoxide_entity::{
     account, account_preference, account_user, banner, campaign, manager, user, zone,
 };
-use reoxide_server::admin::accounts::create_admin;
+use reoxide_server::admin::accounts::{create_admin, lock_administrators};
 use reoxide_server::app::App;
 use reoxide_server::sample;
-use sea_orm::{ActiveModelTrait, ActiveValue::Set, EntityTrait, PaginatorTrait, QueryOrder};
+use sea_orm::{
+    ActiveModelTrait, ActiveValue::Set, EntityTrait, PaginatorTrait, QueryOrder, TransactionTrait,
+};
 use serde_json::{Value, json};
 
 /// The code at the end of the link that a server has logged, if it has.
 fn code(server: &Server) -> Option<String> {
     let start = format!("{}/setup/", server.url);
-    let log = LOG.lock();
+    let log = server.log();
     let (_, rest) = log.split_once(&start)?;
     Some(rest.chars().take_while(char::is_ascii_hexdigit).collect())
 }
@@ -380,8 +382,15 @@ fn the_sample_is_there_once_and_belongs_to_the_first_administrator() {
         });
         let server = server.await;
         let (app, _task) = App::start(options.unwrap()).await.unwrap();
-        // Two containers may start at the same time.
-        let (first_one, second_one) = tokio::join!(sample::create(&app), sample::create(&app));
+        // Two containers may start at the same time. Both find no sample before they wait for the
+        // lock, so the second finds it only once it has the lock.
+        let held = world.db.begin().await.unwrap();
+        lock_administrators(&held).await.unwrap();
+        let (first_one, second_one, ()) =
+            tokio::join!(sample::create(&app), sample::create(&app), async {
+                eventually(async || (waiting_for_locks(&world).await == 2).then_some(())).await;
+                held.rollback().await.unwrap();
+            });
         let website = first_one.unwrap();
         assert_eq!(second_one.unwrap(), website);
         assert_eq!(campaign::Entity::find().count(&world.db).await.unwrap(), 1);

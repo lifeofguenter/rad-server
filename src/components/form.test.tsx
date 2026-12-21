@@ -1,10 +1,10 @@
-import { QueryClientProvider } from "@tanstack/react-query";
+import { defaultScheduler, notifyManager, QueryClientProvider } from "@tanstack/react-query";
 import { act, render, screen, waitFor, within } from "@testing-library/react";
 import { userEvent } from "@testing-library/user-event";
 import { type ReactNode, useState } from "react";
 import { createMemoryRouter, MemoryRouter, RouterProvider } from "react-router";
 import { Toaster } from "sonner";
-import { describe, expect, test, vi } from "vitest";
+import { describe, expect, onTestFinished, test, vi } from "vitest";
 
 import {
   ApiForm,
@@ -215,6 +215,39 @@ describe("a form", () => {
     await user.type(name, " 2  ");
     await user.click(screen.getByRole("button", { name: "Save changes" }));
     await waitFor(() => expect(name).toHaveValue("Top 2"));
+  });
+
+  test("can be saved again only once it has what the server made of the last save", async () => {
+    // TanStack tells React about new answers in a batch of its own, which may come after the save.
+    notifyManager.setScheduler((callback) => setTimeout(callback, 30));
+    onTestFinished(() => notifyManager.setScheduler(defaultScheduler));
+    let zone = { id: null as number | null, name: "Top" };
+    const sent = answer({
+      "GET /zone": () => zone,
+      "PUT /zone": ({ body }) => {
+        zone = { ...(body as typeof zone), id: 7 };
+        return null;
+      },
+    });
+    function ZoneForm() {
+      const { data } = useApi<typeof zone>("/zone");
+      if (!data) return null;
+      return (
+        <ApiForm values={data} save={(form) => api.put("/zone", form)}>
+          <TextRow name="name" label="Name" />
+        </ApiForm>
+      );
+    }
+    const user = show(<ZoneForm />);
+    const save = await screen.findByRole("button", { name: "Save changes" });
+    await user.click(save);
+    expect(await screen.findByText("Saved")).toBeVisible();
+    await waitFor(() => expect(save).toBeEnabled());
+    await user.click(save);
+    const saves = () => sent.filter(({ method }) => method === "PUT").map(({ body }) => body);
+    await waitFor(() => expect(saves()).toHaveLength(2));
+    // Without the id a second zone would be made.
+    expect(saves()[1]).toEqual({ id: 7, name: "Top" });
   });
 
   test("keeps what is typed while it saves, as it is still to be saved", async () => {

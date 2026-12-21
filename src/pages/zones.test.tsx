@@ -323,7 +323,10 @@ describe("advanced settings of a zone", () => {
       append_always: true,
     });
     await user.selectOptions(chain, "None");
-    await user.click(screen.getByRole("button", { name: "Save changes" }));
+    const save = screen.getByRole("button", { name: "Save changes" });
+    // The first save is over once the form has what the server made of it.
+    await waitFor(() => expect(save).toBeEnabled());
+    await user.click(save);
     await waitFor(() => expect(sent.filter(({ method }) => method === "PUT")).toHaveLength(2));
     expect(sent.findLast(({ method }) => method === "PUT")?.body).toMatchObject({ chain_zone_id: null });
   });

@@ -12,6 +12,9 @@ use lettre::message::Mailbox;
 
 use crate::storage::StorageOptions;
 
+/// Where the server listens unless told otherwise.
+pub const DEFAULT_LISTEN: &str = "0.0.0.0:8080";
+
 #[derive(Debug, Clone, Args)]
 pub struct Options {
     #[arg(long, env = "DATABASE_URL", hide_env_values = true)]
@@ -20,7 +23,7 @@ pub struct Options {
     #[arg(long, env = "REDIS_URL", hide_env_values = true)]
     pub redis_url: String,
 
-    #[arg(long, env = "LISTEN", default_value = "0.0.0.0:8080")]
+    #[arg(long, env = "LISTEN", default_value = DEFAULT_LISTEN)]
     pub listen: SocketAddr,
 
     /// Signs delivery URLs. All servers need the same one. At least 32 characters.

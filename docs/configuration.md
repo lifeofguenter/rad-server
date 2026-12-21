@@ -98,6 +98,10 @@ Allow at least 10 seconds before the server is killed (`terminationGracePeriodSe
 `stop_grace_period`). If Redis stored a batch but its answer did not arrive in time, that batch is
 counted twice.
 
-`/health` waits at most a second for each database, and a request waits at most 5 seconds for a
+`/healthz` answers `{"redis": true, "database": true}`, with `false` for a database that does not
+answer. Its status is 200 either way, as ads are served without them. The image checks itself with
+`reoxide-server healthcheck`, which fails unless the server on `LISTEN` answers.
+
+`/healthz` waits at most a second for each database, and a request waits at most 5 seconds for a
 connection to Postgres. With reverse lookups on, a request from a new address waits at most 5
 seconds for its host name.

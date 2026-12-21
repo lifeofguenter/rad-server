@@ -418,6 +418,8 @@ pub struct Agency {
 /// A server on a local port, stopped at the end of the test.
 pub struct Server {
     pub url: String,
+    /// Where `LOG` ended when the server got its port.
+    log_from: usize,
     apps: Apps,
     db: DatabaseConnection,
     stop: tokio_util::sync::CancellationToken,
@@ -507,15 +509,19 @@ impl World {
         &self,
         change: impl FnOnce(&mut reoxide_server::options::Options),
     ) -> Server {
+        // Once it is due, maintenance changes statistics and campaigns at a moment no test chooses.
+        // Tests about it run it themselves.
+        self.postpone_maintenance().await;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
+        let log_from = LOG.lock().len();
         let mut options = self.options(&url).await;
         change(&mut options);
         let stop = tokio_util::sync::CancellationToken::new();
         let task = tokio::spawn(reoxide_server::http::serve_on(listener, options, stop.clone()));
         let (apps, db) = (self.apps.clone(), self.db.clone());
-        let server = Server { url, apps, db, stop, task };
-        while reqwest::get(format!("{}/health", server.url)).await.is_err() {
+        let server = Server { url, log_from, apps, db, stop, task };
+        while reqwest::get(format!("{}/healthz", server.url)).await.is_err() {
             assert!(!server.task.is_finished(), "the server did not start");
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
@@ -547,6 +553,12 @@ impl Bucket {
 }
 
 impl Server {
+    /// What has been logged since this server started. A server that had the same port before,
+    /// and so the same address, had stopped by then.
+    pub fn log(&self) -> String {
+        LOG.lock()[self.log_from..].to_owned()
+    }
+
     pub async fn get(&self, client: &reqwest::Client, path: &str) -> reqwest::Response {
         client.get(format!("{}{path}", self.url)).send().await.unwrap()
     }
@@ -565,15 +577,17 @@ pub fn browser() -> reqwest::Client {
     reqwest::Client::builder().cookie_store(true).redirect(no_redirects).build().unwrap()
 }
 
-/// Waits for a change to reach delivery.
+/// Waits for a change to reach delivery. The limit only keeps a test that fails from hanging, so it
+/// leaves room for slow machines, as with coverage on CI.
 pub async fn eventually<T>(mut probe: impl AsyncFnMut() -> Option<T>) -> T {
-    for _ in 0..200 {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
         if let Some(found) = probe().await {
             return found;
         }
+        assert!(tokio::time::Instant::now() < deadline, "it did not happen in time");
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
-    panic!("it did not happen in time");
 }
 
 /// How many connections to the database of the test wait for a lock.

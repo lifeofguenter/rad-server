@@ -57,7 +57,10 @@ async function choose(user: User, box: HTMLElement, ...names: string[]) {
 async function save(user: User, sent: Sent): Promise<Rule[]> {
   const saves = () => sent.filter(({ method }) => method === "PUT");
   const before = saves().length;
-  await user.click(screen.getByRole("button", { name: "Save changes" }));
+  const button = screen.getByRole("button", { name: "Save changes" });
+  // The save before is over once the form has what the server made of it.
+  await waitFor(() => expect(button).toBeEnabled());
+  await user.click(button);
   await waitFor(() => expect(saves()).toHaveLength(before + 1));
   return (saves()[before]!.body as { rules: Rule[] }).rules;
 }

@@ -235,7 +235,8 @@ describe("changes", () => {
     act(() => result.current.remove.mutate(1));
     expect(await screen.findByText("Deleted")).toBeVisible();
     await waitFor(() => expect(done).toHaveBeenCalledWith(null, 1));
-    expect(result.current.zones.data).toEqual([]);
+    // The hook learns of the new list in TanStack's next batch, which may come after `done`.
+    await waitFor(() => expect(result.current.zones.data).toEqual([]));
   });
 
   test("without a message say nothing when they work, and show what went wrong unless asked not to", async () => {
@@ -256,7 +257,7 @@ describe("changes", () => {
     await act(() => result.current.loud.mutateAsync(2).catch(() => {}));
     expect(await screen.findByText("Still in use")).toBeVisible();
     await act(() => result.current.silent.mutateAsync(3).catch(() => {}));
-    expect(result.current.silent.error?.message).toBe("Not shown");
+    await waitFor(() => expect(result.current.silent.error?.message).toBe("Not shown"));
     expect(screen.queryByText("Not shown")).not.toBeInTheDocument();
   });
 

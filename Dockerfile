@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 
-FROM node:24-trixie-slim AS web
+FROM node:26-trixie-slim AS web
 WORKDIR /app
 COPY package.json package-lock.json ./
 RUN npm ci
@@ -29,5 +29,8 @@ LABEL org.opencontainers.image.source=https://github.com/lifeofguenter/reoxide-a
 LABEL org.opencontainers.image.licenses=GPL-3.0-only
 COPY --from=binary --chmod=755 /reoxide-server /usr/local/bin/
 EXPOSE 8080
+# There is no shell and no curl in here, so the server checks itself.
+HEALTHCHECK --interval=10s --timeout=10s --start-period=60s --start-interval=1s \
+    CMD ["/usr/local/bin/reoxide-server", "healthcheck"]
 ENTRYPOINT ["/usr/local/bin/reoxide-server"]
 CMD ["serve"]

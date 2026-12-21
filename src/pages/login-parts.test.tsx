@@ -146,7 +146,7 @@ describe("the first login", () => {
     await user.click(screen.getByRole("button", { name: "Authenticator app" }));
     expect(await screen.findByRole("status", { name: "Key" })).toHaveTextContent("ABCD EFGH IJ");
     await user.click(screen.getByRole("button", { name: "Back" }));
-    expect(screen.getByRole("button", { name: "Authenticator app" })).toBeVisible();
+    expect(await screen.findByRole("button", { name: "Authenticator app" })).toBeVisible();
     await user.click(screen.getByRole("button", { name: "Back" }));
     expect(await screen.findByLabelText("Username")).toBeVisible();
   });

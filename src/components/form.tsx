@@ -1,5 +1,5 @@
-import { useQueryClient } from "@tanstack/react-query";
-import { type ComponentProps, type ReactNode, useEffect, useId, useRef, useState } from "react";
+import { notifyManager, useQueryClient } from "@tanstack/react-query";
+import { type ComponentProps, type ReactNode, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import {
   Controller,
   type DefaultValues,
@@ -80,6 +80,10 @@ export function ApiForm<T extends FieldValues, R>(props: FormProps<T, R>) {
   const crash = useCrash();
   const form = useForm<T>({ defaultValues: values as DefaultValues<T> });
   const { isDirty, isSubmitting } = form.formState;
+  // From the click until the form has what the server made of it. `isSubmitting` ends earlier, as
+  // the form is reset to what was saved before that is loaded again.
+  const [saving, setSaving] = useState(false);
+  const busy = isSubmitting || saving;
   // What the form shows where nothing has been changed here.
   const base = useRef<unknown>(values);
   /** Shows `next`, with what has been changed here on top. */
@@ -91,12 +95,19 @@ export function ApiForm<T extends FieldValues, R>(props: FormProps<T, R>) {
     }
   };
   // What was changed elsewhere is taken over, except where somebody has changed it here.
-  const latest = JSON.stringify(values);
-  const shown = useRef(latest);
+  const latest = useRef(values);
+  useLayoutEffect(() => {
+    latest.current = values;
+  });
+  const shown = useRef(JSON.stringify(values));
+  const takeOver = () => {
+    const next = JSON.stringify(latest.current);
+    if (shown.current === next) return;
+    shown.current = next;
+    restart(latest.current, changesOf(base.current, form.getValues()));
+  };
   useEffect(() => {
-    if (shown.current === latest || isSubmitting) return;
-    shown.current = latest;
-    restart(values, changesOf(base.current, form.getValues()));
+    if (!busy) takeOver();
   });
   const [problem, setProblem] = useState<string[]>([]);
   const element = useRef<HTMLFormElement>(null);
@@ -105,6 +116,14 @@ export function ApiForm<T extends FieldValues, R>(props: FormProps<T, R>) {
     if (problem.length > 0) element.current?.querySelector<HTMLElement>("[aria-invalid=true]")?.focus();
   }, [problem]);
   const send = async (values: T) => {
+    setSaving(true);
+    try {
+      await sendNow(values);
+    } finally {
+      setSaving(false);
+    }
+  };
+  const sendNow = async (values: T) => {
     setProblem([]);
     const started = where();
     try {
@@ -122,6 +141,10 @@ export function ApiForm<T extends FieldValues, R>(props: FormProps<T, R>) {
       restart(saved, typed);
       if (done) toast.success(done);
       await refresh(client);
+      // What the server made of it reaches this form in TanStack's next batch. Until it is here, a
+      // second save would send new rows without the ids they were given.
+      await new Promise((resolve) => notifyManager.schedule(() => resolve(null)));
+      takeOver();
       // Unless somebody has gone elsewhere meanwhile.
       if (where() === started) onSaved?.(result, values);
     } catch (error) {
@@ -156,7 +179,7 @@ export function ApiForm<T extends FieldValues, R>(props: FormProps<T, R>) {
         {!props.disabled && (
           <div className="sticky bottom-0 z-10 flex flex-wrap items-center justify-end gap-3 bg-background/95 py-4 in-[[role=dialog]]:bg-card/95">
             {typeof cancel === "function" ? cancel(isDirty) : cancel}
-            <Button type="submit" variant="primary" className="min-w-36" busy={isSubmitting}>
+            <Button type="submit" variant="primary" className="min-w-36" busy={busy}>
               {submit}
             </Button>
           </div>

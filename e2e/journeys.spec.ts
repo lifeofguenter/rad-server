@@ -146,11 +146,13 @@ test.describe("as a manager", () => {
     const code = page.getByRole("textbox", { name: "Code", exact: true });
     await expect(code, "the tag is for this zone").toHaveValue(new RegExp(`data-reoxide-zoneid="${id}"`));
     const news = publish((await script.inputValue()) + (await code.inputValue()));
+    // Delivery takes over the link within a second or two. The page is opened only once that is
+    // done, as each opening may count a view.
+    const served = async () => (await fetch(`${process.env.E2E_SERVER}/d/ad.js?zoneid=${id}`)).text();
+    await expect.poll(served, { message: "delivery has the banner" }).toMatch(new RegExp(`\\bb=${banner}\\b`));
     const ad = page.locator("ins").getByRole("img", { name: company });
-    await expect(async () => {
-      await page.goto(news);
-      await expect(ad, "the picture is shown").toBeVisible({ timeout: 1000 });
-    }).toPass();
+    await page.goto(news);
+    await expect(ad, "the picture is shown").toBeVisible();
     const opened = page.waitForEvent("popup");
     await ad.click();
     await expect(await opened, "a click leads to the shop").toHaveURL(landing);
