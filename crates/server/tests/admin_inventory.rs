@@ -1801,10 +1801,11 @@ fn forms_with_files_that_are_broken_or_too_large_are_refused() {
         let problem = client.send(multipart(cut_off)).await.fails(400);
         assert_eq!(problem["message"], "field \"form\" received with incomplete data");
 
-        // More than a video and an image together, and the room around them.
+        // More than a video and an image together, and the room around them. The server refuses
+        // while 16 megabytes are still on their way, and the sender still gets the answer.
         let megabyte = vec![b'x'; 1024 * 1024];
         let mut large = vec![part("note")];
-        large.extend(std::iter::repeat_n(megabyte, 122));
+        large.extend(std::iter::repeat_n(megabyte, 137));
         large.push(end);
         let problem = client.send(multipart(large)).await.fails(422);
         assert_eq!(problem["fields"], json!({ "file": "The file exceeds the allowed size" }));

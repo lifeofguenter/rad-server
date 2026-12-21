@@ -29,12 +29,6 @@ enum Command {
     Serve(Box<Options>),
     /// Add a sample campaign and website once, and serve a page with its ads. For trying the server.
     Sample(Box<Options>),
-    /// Fail unless the server or sample page on this computer answers. For a container's health
-    /// check.
-    Healthcheck {
-        #[arg(long, env = "LISTEN", default_value = DEFAULT_LISTEN)]
-        listen: SocketAddr,
-    },
     /// Bring the database schema up to date.
     Migrate {
         #[arg(long, env = "DATABASE_URL", hide_env_values = true)]
@@ -56,6 +50,12 @@ enum Command {
         database_url: String,
         #[arg(long)]
         username: String,
+    },
+    /// Fail unless the server or sample page on this computer answers. For a container's health
+    /// check.
+    Healthcheck {
+        #[arg(long, env = "LISTEN", default_value = DEFAULT_LISTEN)]
+        listen: SocketAddr,
     },
 }
 

@@ -155,6 +155,8 @@ fn the_help_names_every_command() {
             ADMIN_PASSWORD, or asks for it\n  \
             reset-second-factor  Forget somebody's passkeys, authenticator app and recovery \
             codes. They set up new ones at the next login\n  \
+            healthcheck          Fail unless the server or sample page on this computer \
+            answers. For a container's health check\n  \
             help                 Print this message or the help of the given subcommand(s)\n\n\
             Options:\n  \
             -h, --help     Print help\n  \

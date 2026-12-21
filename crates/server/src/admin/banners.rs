@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use axum::extract::{DefaultBodyLimit, Multipart, Path, Query, State};
 use axum::http::StatusCode;
+use axum::middleware;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
@@ -29,6 +30,7 @@ use super::access::{Actor, Owner, Scope};
 use super::audit::{self, Subject};
 use super::campaigns::{StatusChange, copy_banner, forget_companion, set_companion};
 use super::error::{Error, Valid, problem, problems_of};
+use super::linger::linger;
 use super::uploads::{self, Permit, Received, Upload};
 use super::{Created, links, trimmed};
 use crate::app::App;
@@ -39,7 +41,8 @@ pub fn router() -> Router<Arc<App>> {
         .route("/banners", get(list).post(create))
         .route("/banners/{id}", get(show).put(update).delete(delete))
         // A video with the image above it, and some room for the form around them.
-        .layer(DefaultBodyLimit::max(uploads::MAX_VIDEO + uploads::MAX_IMAGE + 1024 * 1024));
+        .layer(DefaultBodyLimit::max(uploads::MAX_VIDEO + uploads::MAX_IMAGE + 1024 * 1024))
+        .layer(middleware::from_fn(linger));
     Router::new()
         .merge(uploads)
         .route("/banners/status", put(change_status))

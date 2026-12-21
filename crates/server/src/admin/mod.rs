@@ -28,6 +28,7 @@ pub mod conversions;
 pub mod error;
 pub mod factors;
 pub mod global_settings;
+mod linger;
 pub mod links;
 pub mod login;
 pub mod own_preferences;
