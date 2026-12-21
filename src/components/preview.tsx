@@ -9,6 +9,8 @@ export function Preview({ id, name, width, height, version = 0 }: PreviewProps) 
     <iframe
       title={`Preview of ${name}`}
       src={withQuery(`/api/banners/${id}/preview`, { version: version || undefined })}
+      // Even without the server's header. Links of the ad open in a window of their own.
+      sandbox="allow-scripts allow-popups allow-popups-to-escape-sandbox"
       style={{ width: width || "100%", height: height || 250 }}
       className="block max-w-full border bg-canvas"
     />

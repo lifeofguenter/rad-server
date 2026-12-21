@@ -2,6 +2,7 @@ import { QueryClientProvider } from "@tanstack/react-query";
 import { act, renderHook, screen, waitFor } from "@testing-library/react";
 import { HttpResponse } from "msw";
 import type { ReactNode } from "react";
+import { MemoryRouter, useNavigate } from "react-router";
 import { Toaster } from "sonner";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
@@ -14,7 +15,7 @@ function withClient() {
   const client = createQueryClient();
   const wrapper = ({ children }: { children: ReactNode }) => (
     <QueryClientProvider client={client}>
-      {children}
+      <MemoryRouter initialEntries={["/zones/1"]}>{children}</MemoryRouter>
       <Toaster />
     </QueryClientProvider>
   );
@@ -234,7 +235,8 @@ describe("changes", () => {
     act(() => result.current.remove.mutate(1));
     expect(await screen.findByText("Deleted")).toBeVisible();
     await waitFor(() => expect(done).toHaveBeenCalledWith(null, 1));
-    expect(result.current.zones.data).toEqual([]);
+    // The hook learns of the new list in TanStack's next batch, which may come after `done`.
+    await waitFor(() => expect(result.current.zones.data).toEqual([]));
   });
 
   test("without a message say nothing when they work, and show what went wrong unless asked not to", async () => {
@@ -255,7 +257,46 @@ describe("changes", () => {
     await act(() => result.current.loud.mutateAsync(2).catch(() => {}));
     expect(await screen.findByText("Still in use")).toBeVisible();
     await act(() => result.current.silent.mutateAsync(3).catch(() => {}));
-    expect(result.current.silent.error?.message).toBe("Not shown");
+    await waitFor(() => expect(result.current.silent.error?.message).toBe("Not shown"));
     expect(screen.queryByText("Not shown")).not.toBeInTheDocument();
+  });
+
+  test("go on only from where they began, while it is still shown", async () => {
+    let finish = () => {};
+    const sent = answer({ "POST /zones/1/copies": () => new Promise((resolve) => (finish = () => resolve({ id: 2 }))) });
+    const { client, wrapper } = withClient();
+    const done = vi.fn();
+    const { result, unmount } = renderHook(
+      () => ({
+        navigate: useNavigate(),
+        copy: useChange(() => api.post<{ id: number }>("/zones/1/copies"), { onSuccess: done }),
+      }),
+      { wrapper },
+    );
+    const copied = (times: number) =>
+      waitFor(() => expect(client.getMutationCache().findAll({ status: "success" })).toHaveLength(times));
+    const copy = async () => {
+      const before = sent.length;
+      act(() => result.current.copy.mutate());
+      await waitFor(() => expect(sent).toHaveLength(before + 1));
+    };
+
+    // Another zone, on a page of the same kind.
+    await copy();
+    await act(() => result.current.navigate("/zones/2"));
+    finish();
+    await copied(1);
+    expect(done).not.toHaveBeenCalled();
+
+    await copy();
+    finish();
+    await copied(2);
+    expect(done).toHaveBeenCalledWith({ id: 2 }, undefined);
+
+    await copy();
+    unmount();
+    finish();
+    await copied(3);
+    expect(done).toHaveBeenCalledOnce();
   });
 });

@@ -152,7 +152,7 @@ async fn is_taken(
 }
 
 /// Brings the links of a new or changed banner in line with what fits it now.
-pub async fn relink_banner(db: &impl ConnectionTrait, banner: &banner::Model) -> Result<(), Error> {
+pub async fn relink_banner(db: &impl ConnectionTrait, banner: &banner::Model) -> Result<(), DbErr> {
     let linked: Vec<i64> = banner_zone::Entity::find()
         .select_only()
         .column(banner_zone::Column::ZoneId)
@@ -347,9 +347,9 @@ pub struct LinkResult {
 async fn zones_of_manager(
     db: &impl ConnectionTrait,
     manager_id: i64,
-) -> Result<Vec<(zone::Model, Option<website::Model>)>, DbErr> {
+) -> Result<Vec<(zone::Model, website::Model)>, DbErr> {
     zone::Entity::find()
-        .find_also_related(website::Entity)
+        .find_both_related(website::Entity)
         .filter(website::Column::ManagerId.eq(manager_id))
         .order_by_asc(website::Column::Name)
         .order_by_asc(website::Column::Id)
@@ -386,7 +386,6 @@ async fn linkable_zones(
     let stats: BTreeMap<i64, _> = stats.into_iter().map(|row| (row.0, row)).collect();
     let mut websites: Vec<LinkableWebsite> = Vec::new();
     for (zone, website) in zones_of_manager(db, manager_id).await? {
-        let Some(website) = website else { continue };
         let is_linked = linked.contains(&zone.id);
         let fits = banners.iter().any(|banner| fits(banner, &zone));
         if !fits && !is_linked && !with_unfit {
@@ -913,7 +912,9 @@ pub struct ProbableBanner {
     pub campaign_weight: i32,
     pub weight: i32,
     pub has_rules: bool,
-    pub has_caps: bool,
+    /// Caps of the banner, and those of its campaign, which are set in different places.
+    pub banner_caps: bool,
+    pub campaign_caps: bool,
 }
 
 /// How likely each ad of a zone is to be chosen, if its rules and caps allow it.
@@ -941,14 +942,6 @@ async fn probabilities(
         .filter_map(|(banner, campaign)| {
             let campaign = campaign?;
             let hidden = |what, id| hidden(&actor, campaign.anonymous, what, id);
-            let caps = [
-                banner.total_cap,
-                banner.session_cap,
-                banner.block_seconds,
-                campaign.total_cap,
-                campaign.session_cap,
-                campaign.block_seconds,
-            ];
             Some(ProbableBanner {
                 id: banner.id,
                 name: hidden("banner", banner.id).unwrap_or(banner.name),
@@ -958,7 +951,12 @@ async fn probabilities(
                 campaign_weight: campaign.weight,
                 weight: banner.weight,
                 has_rules: !banner.rules.0.is_empty(),
-                has_caps: caps.iter().any(|cap| *cap > 0),
+                banner_caps: [banner.total_cap, banner.session_cap, banner.block_seconds]
+                    .iter()
+                    .any(|cap| *cap > 0),
+                campaign_caps: [campaign.total_cap, campaign.session_cap, campaign.block_seconds]
+                    .iter()
+                    .any(|cap| *cap > 0),
                 campaign: hidden("campaign", campaign.id).unwrap_or(campaign.name),
             })
         })

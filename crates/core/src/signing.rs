@@ -49,6 +49,12 @@ impl Signer {
         Self { mac: Hmac::new_from_slice(secret).expect("HMAC accepts keys of any length") }
     }
 
+    /// With a key of its own, for tests.
+    #[cfg(test)]
+    pub(crate) fn random() -> Self {
+        Self::new(&rand::random::<[u8; 32]>())
+    }
+
     pub fn sign(&self, claim: &Claim) -> String {
         URL_SAFE_NO_PAD.encode(self.compute(claim).finalize().into_bytes())
     }
@@ -106,12 +112,10 @@ pub fn is_safe_destination(url: &str) -> bool {
         "view-source",
         "ftp",
     ];
-    is_web_address(url)
-        || !url.chars().any(char::is_control)
-            && url::Url::parse(url).is_ok_and(|url| {
-                let scheme = url.scheme();
-                !matches!(scheme, "http" | "https") && !REFUSED.contains(&scheme)
-            })
+    // Web addresses pass too: the url crate refuses http(s) without a host, so each one that
+    // parses is one `is_web_address` accepts.
+    !url.chars().any(char::is_control)
+        && url::Url::parse(url).is_ok_and(|url| !REFUSED.contains(&url.scheme()))
 }
 
 #[cfg(test)]
@@ -126,7 +130,7 @@ mod tests {
 
     #[test]
     fn accepts_only_exactly_what_was_signed() {
-        let signer = Signer::new(b"secret");
+        let signer = Signer::random();
         let claim = click(Some("https://example.com/"));
         let signature = signer.sign(&claim);
         let valid = |claim: &Claim| signer.verify(claim, &signature, 0, NOW);
@@ -138,14 +142,14 @@ mod tests {
         assert!(!valid(&Claim { zone_id: 8, ..claim }));
         assert!(!valid(&Claim { issued_at: NOW + 1, ..claim }));
         assert!(!valid(&Claim { purpose: Purpose::Impression, ..claim }));
-        assert!(!Signer::new(b"other").verify(&claim, &signature, 0, NOW));
+        assert!(!Signer::random().verify(&claim, &signature, 0, NOW));
         assert!(!signer.verify(&claim, "", 0, NOW));
         assert!(!signer.verify(&claim, &signature[..10], 0, NOW));
     }
 
     #[test]
     fn urls_expire_when_a_validity_is_set() {
-        let signer = Signer::new(b"secret");
+        let signer = Signer::random();
         let claim = click(None);
         let signature = signer.sign(&claim);
         assert!(signer.verify(&claim, &signature, 60, NOW + 60));
@@ -157,13 +161,20 @@ mod tests {
 
     #[test]
     fn signers_do_not_show_their_secret() {
-        assert_eq!(format!("{:?}", Signer::new(b"secret")), "Signer");
+        assert_eq!(format!("{:?}", Signer::random()), "Signer");
     }
 
     #[test]
     fn clicks_lead_to_the_web_and_to_apps_but_run_nothing() {
         let kind = |url: &str| (is_web_address(url), is_safe_destination(url));
-        for url in ["http://example.com", "https://example.com/a?b=c#d"] {
+        for url in [
+            "http://example.com",
+            "https://example.com/a?b=c#d",
+            "HTTP://EXAMPLE.COM",
+            "http:example.com",
+            "https:///example.com",
+            "http://[::1]:8080/",
+        ] {
             assert_eq!(kind(url), (true, true), "{url}");
         }
         for url in ["tel:+4612345678", "mailto:shop@example.com?subject=Hello", "myapp://offer/5"] {
@@ -173,6 +184,9 @@ mod tests {
             "",
             "/relative",
             "//example.com",
+            "http://",
+            "https:",
+            "http:///",
             "javascript:alert(1)",
             "JavaScript:alert(1)",
             " javascript:alert(1)",

@@ -43,34 +43,37 @@ pub async fn vast(State(app): State<Arc<App>>, mut visitor: Visitor) -> Response
     let origin = visitor.origin.clone();
     let skip = visitor.id("skipoffset").and_then(|seconds| u32::try_from(seconds).ok());
     let mut server = Server::new(&app, &mut visitor);
-    let mut ads = Vec::new();
+    let mut chosen = Vec::new();
     for (place, parts) in zones {
         server.wanted = Wanted::Video;
         let served = server.serve(&parts);
-        let Some(ad) = served.ad.clone() else { continue };
-        let Creative::Video { video, .. } = &ad.creative else { continue };
+        // Only video creatives are wanted, so an ad that is served has one.
+        let Some((ad, Creative::Video { video, video_file, file, html })) =
+            served.ad.as_ref().map(|ad| (ad.clone(), ad.creative.clone()))
+        else {
+            continue;
+        };
         let companion = video.companion_id.map(|id| {
             server.wanted = Wanted::Page;
             server.serve(&request::parse(&format!("bannerid:{id}")))
         });
-        ads.push((place, served, companion));
+        chosen.push(Chosen { place, ad, video, video_file, file, html, served, companion });
     }
     let random = random();
     let addresses = Addresses::of(&app);
     let renderer = addresses.renderer(&app);
-    let prepared: Vec<_> = ads
-        .iter()
-        .filter_map(|(place, served, companion)| {
-            let ad = served.ad.as_deref()?;
-            let Creative::Video { video, video_file, .. } = &ad.creative else { return None };
-            let mut video = video.clone();
+    let prepared: Vec<_> = chosen
+        .into_iter()
+        .map(|mut chosen| {
+            let video = &mut chosen.video;
             // The tag knows its player better than the banner does.
             if let Some(skip) = skip.filter(|seconds| *seconds > 0) {
                 video.skip_after_seconds = Some(skip);
             }
+            let zone = chosen.served.zone.as_ref();
             let placement = Placement {
-                zone_id: served.zone.as_ref().map_or(0, |zone| zone.id),
-                website_id: served.zone.as_ref().map_or(0, |zone| zone.website_id),
+                zone_id: zone.map_or(0, |zone| zone.id),
+                website_id: zone.map_or(0, |zone| zone.website_id),
                 ..placement(server.visitor, &random)
             };
             // Other ad servers want to know the page and a random number, for example.
@@ -78,20 +81,21 @@ pub async fn vast(State(app): State<Arc<App>>, mut visitor: Visitor) -> Response
             let files = video.alternatives.iter_mut().map(|file| &mut file.url);
             let own = [&mut video.wrapped_url, &mut video.file_url].into_iter();
             for url in own.chain(others).chain(files) {
-                *url = renderer.expand_url(ad, &placement, url);
+                *url = renderer.expand_url(&chosen.ad, &placement, url);
             }
-            if !video_file.is_empty() {
-                video.file_url = renderer.file_url(video_file);
-                video.media_type = media_type(video_file);
+            if !chosen.video_file.is_empty() {
+                video.file_url = renderer.file_url(&chosen.video_file);
+                video.media_type = media_type(&chosen.video_file);
             }
-            Some((place, ad, video, placement, served, companion.as_ref()))
+            (chosen, placement)
         })
         .collect();
     let entries: Vec<Entry> = prepared
         .iter()
-        .map(|(place, ad, video, placement, served, companion)| {
-            let place = if place.is_empty() { ad.id.to_string() } else { place.to_string() };
-            Entry { place, ..entry(&renderer, ad, video, placement, served, *companion) }
+        .map(|(chosen, placement)| {
+            let place = &chosen.place;
+            let place = if place.is_empty() { chosen.ad.id.to_string() } else { place.clone() };
+            Entry { place, ..entry(&renderer, chosen, placement) }
         })
         .collect();
     let counts = server.visitor.snapshot.settings.logging.impressions;
@@ -113,14 +117,22 @@ fn media_type(file: &str) -> String {
     mime_guess::from_path(file).first_or_octet_stream().to_string()
 }
 
-fn entry<'a>(
-    renderer: &Renderer,
-    ad: &'a Ad,
-    video: &'a vast::Video,
-    placement: &Placement,
-    served: &Served,
-    companion: Option<&Served>,
-) -> Entry<'a> {
+/// A video ad for a place in the break, with the parts of its creative.
+struct Chosen {
+    place: String,
+    ad: Arc<Ad>,
+    video: Box<vast::Video>,
+    /// Path of the video, if it was uploaded.
+    video_file: String,
+    /// The content of an overlay.
+    file: String,
+    html: String,
+    served: Served,
+    companion: Option<Served>,
+}
+
+fn entry<'a>(renderer: &Renderer, chosen: &'a Chosen, placement: &Placement) -> Entry<'a> {
+    let (ad, video, served) = (&*chosen.ad, &*chosen.video, &chosen.served);
     let click_url = if !video.wrapped_url.is_empty() {
         // The other ad server knows where the click leads, this one only counts it.
         Some(format!("{}&trackonly=1", renderer.click_url(ad, placement, None)))
@@ -143,8 +155,8 @@ fn entry<'a>(
         event_urls: vast::event_names()
             .map(|name| (name, renderer.event_url(ad.id, name, placement)))
             .collect(),
-        overlay: overlay(renderer, ad, video, placement, served),
-        companion: companion.and_then(|served| {
+        overlay: overlay(renderer, chosen, placement),
+        companion: chosen.companion.as_ref().and_then(|served| {
             let ad = served.ad.as_deref()?;
             let html = served.html.clone();
             Some(Companion { width: ad.width, height: ad.height, html })
@@ -152,25 +164,19 @@ fn entry<'a>(
     }
 }
 
-fn overlay(
-    renderer: &Renderer,
-    ad: &Ad,
-    video: &vast::Video,
-    placement: &Placement,
-    served: &Served,
-) -> Option<OverlayMarkup> {
-    let Creative::Video { file, html, .. } = &ad.creative else { return None };
-    let resource = match video.overlay.as_ref()? {
+fn overlay(renderer: &Renderer, chosen: &Chosen, placement: &Placement) -> Option<OverlayMarkup> {
+    let (ad, file) = (&*chosen.ad, &chosen.file);
+    let resource = match chosen.video.overlay.as_ref()? {
         Overlay::Text { title, description, call } => {
             Resource::Html(Overlay::text_html(title, description, call))
         }
-        Overlay::Html => Resource::Html(renderer.expand_html(ad, placement, html)),
+        Overlay::Html => Resource::Html(renderer.expand_html(ad, placement, &chosen.html)),
         Overlay::Image => {
             Resource::Image { url: renderer.file_url(file), media_type: media_type(file) }
         }
     };
     let has_size = ad.width > 0 && ad.height > 0;
     let (width, height) = if has_size { (ad.width, ad.height) } else { OVERLAY_SIZE };
-    let click_url = (!ad.click_url.is_empty()).then(|| served.click_url.clone());
+    let click_url = (!ad.click_url.is_empty()).then(|| chosen.served.click_url.clone());
     Some(OverlayMarkup { width, height, resource, click_url })
 }

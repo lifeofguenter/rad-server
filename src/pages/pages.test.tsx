@@ -219,10 +219,12 @@ describe("saving", () => {
         "GET /banners/3": { ...BANNER, is_insecure } as never,
         "GET /banners": [],
       });
-      const { unmount } = open("/banners/3");
+      const { unmount, client } = open("/banners/3");
       await screen.findByLabelText(/^Name/);
       const warning = screen.queryByText(/^Not shown on secure pages/);
       expect(warning !== null, String(is_insecure)).toBe(is_insecure);
+      // The other banners of its campaign are only asked for once the banner is there.
+      await waitFor(() => expect(client.isFetching(), "everything is loaded").toBe(0));
       unmount();
     }
   });
@@ -1121,7 +1123,9 @@ describe("statistics", () => {
     const period = within(screen.getByRole("group", { name: "Period" }));
     expect(period.getByRole("button", { name: "Last month" })).toHaveAttribute("aria-pressed", "true");
     const { from, to } = periodOf("last_month", today(MANAGER.preferences.timezone), 0);
-    expect(sent.at(-1)?.path).toBe(`/statistics?from=${from}&to=${to}&by=website`);
+    // The period before, for comparison, may be asked for before or after it.
+    const asked = () => sent.map(({ path }) => path);
+    await waitFor(() => expect(asked()).toContain(`/statistics?from=${from}&to=${to}&by=website`));
   });
 
   test("both days of a period can be chosen one after the other", async () => {

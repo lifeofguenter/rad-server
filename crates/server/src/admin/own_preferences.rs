@@ -53,10 +53,8 @@ fn is_editable(name: &str, kind: AccountKind) -> bool {
 }
 
 fn fields(preferences: &Preferences) -> Map<String, Value> {
-    match serde_json::to_value(preferences).expect("preferences are plain data") {
-        Value::Object(fields) => fields,
-        _ => unreachable!("a struct"),
-    }
+    let fields = serde_json::to_value(preferences).and_then(serde_json::from_value);
+    fields.expect("preferences are a struct of plain data")
 }
 
 fn check(preferences: &Preferences) -> Result<(), ValidationErrors> {

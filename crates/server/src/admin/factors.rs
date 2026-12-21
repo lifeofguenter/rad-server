@@ -39,6 +39,7 @@ use super::passwords::digest;
 use super::session::{self, CurrentPassword};
 use super::trimmed;
 use crate::app::App;
+use crate::delivery::client::{self, Hints};
 
 const RECOVERY_CODES: usize = 10;
 /// Without letters and digits that look like others.
@@ -458,12 +459,11 @@ pub async fn confirm_passkey(
 /// Such as "Firefox on Linux".
 fn browser(headers: &HeaderMap) -> String {
     let agent = headers.get(USER_AGENT).and_then(|agent| agent.to_str().ok()).unwrap_or_default();
-    match woothee::parser::Parser::new().parse(agent) {
-        Some(found) if found.name != "UNKNOWN" && found.os != "UNKNOWN" => {
-            format!("{} on {}", found.name, found.os.replace("Mac OSX", "macOS"))
-        }
-        _ => "Passkey".into(),
+    let client = client::detect(agent, Hints::default());
+    if client.browser.is_empty() || client.os.is_empty() {
+        return "Passkey".into();
     }
+    format!("{} on {}", client.browser, client.os)
 }
 
 fn name(name: &str) -> Result<String, Error> {
@@ -560,9 +560,10 @@ async fn remember_use(
 ) -> Result<(), Error> {
     let mut key = parse(row.credential.clone())?;
     let mut row = row.into_active_model();
-    if key.update_credential(result) == Some(true) {
-        row.credential = Set(serde_json::to_value(&key).expect("plain data"));
-    }
+    // The row was found by the id of the passkey, so this is its own result. The row is written
+    // anyway, so it does not matter whether anything has changed.
+    key.update_credential(result);
+    row.credential = Set(serde_json::to_value(&key).expect("plain data"));
     row.last_used_at = Set(Some(Utc::now()));
     row.update(&app.db).await?;
     Ok(())

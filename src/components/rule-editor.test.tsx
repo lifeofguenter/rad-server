@@ -43,11 +43,9 @@ function openRules(rules: Rule[] = [], session = MANAGER): { sent: Sent; user: U
 /** Adds a rule of this kind, and gives the part of the page that is about it. */
 async function add(user: User, label: string) {
   await user.selectOptions(await screen.findByRole("combobox", { name: "Add a rule" }), label);
-  const rules = screen.getAllByRole("listitem", { name: new RegExp(`${escape(label)}$`) });
+  const rules = screen.getAllByRole("listitem", { name: (name) => name.endsWith(label) });
   return within(rules[rules.length - 1]!);
 }
-
-const escape = (text: string) => text.replace(/[()]/g, "\\$&");
 
 /** Chooses from a box with a search, and closes it. */
 async function choose(user: User, box: HTMLElement, ...names: string[]) {
@@ -59,7 +57,10 @@ async function choose(user: User, box: HTMLElement, ...names: string[]) {
 async function save(user: User, sent: Sent): Promise<Rule[]> {
   const saves = () => sent.filter(({ method }) => method === "PUT");
   const before = saves().length;
-  await user.click(screen.getByRole("button", { name: "Save changes" }));
+  const button = screen.getByRole("button", { name: "Save changes" });
+  // The save before is over once the form has what the server made of it.
+  await waitFor(() => expect(button).toBeEnabled());
+  await user.click(button);
   await waitFor(() => expect(saves()).toHaveLength(before + 1));
   return (saves()[before]!.body as { rules: Rule[] }).rules;
 }
@@ -231,7 +232,7 @@ describe("the rule editor", () => {
       { logical: "and", type: "day", op: "any_of", values: [1], timezone: "UTC" },
       { logical: "and", type: "hour", op: "any_of", values: [9], timezone: "UTC" },
     ]);
-    const rule = async (label: string) => within(await screen.findByRole("listitem", { name: new RegExp(`${escape(label)}$`) }));
+    const rule = async (label: string) => within(await screen.findByRole("listitem", { name: (name) => name.endsWith(label) }));
     const region = await rule("Region (second level)");
     // The regions are loaded once they are needed.
     expect(await region.findByRole("button", { name: /^Country: United Kingdom/ })).toBeVisible();

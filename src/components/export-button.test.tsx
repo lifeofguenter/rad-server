@@ -1,6 +1,7 @@
 import { QueryClientProvider } from "@tanstack/react-query";
 import { render, screen, waitFor } from "@testing-library/react";
 import { userEvent } from "@testing-library/user-event";
+import { MemoryRouter } from "react-router";
 import { Toaster } from "sonner";
 import { describe, expect, test, vi } from "vitest";
 
@@ -23,7 +24,9 @@ function show(params: Record<string, string | null>) {
   const user = userEvent.setup();
   render(
     <QueryClientProvider client={createQueryClient()}>
-      <ExportButton path="/statistics/export" params={params} />
+      <MemoryRouter>
+        <ExportButton path="/statistics/export" params={params} />
+      </MemoryRouter>
       <Toaster />
     </QueryClientProvider>,
   );

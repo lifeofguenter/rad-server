@@ -31,6 +31,7 @@ use super::links::hidden;
 use super::sheets::{self, Cell, Sheet, Table};
 use crate::app::App;
 use crate::preferences::{Preferences, StatisticsColumn};
+use crate::settings::Settings;
 use crate::timezone::first_moment;
 
 pub fn router() -> Router<Arc<App>> {
@@ -457,7 +458,14 @@ pub async fn counts(
         );
     }
 
-    let time = Expr::col((conversion::Entity, conversion::Column::ConvertedAt));
+    // A conversion is counted in the interval it falls in, as the rest of the row. Its start can be
+    // on another day than the conversion where a timezone is half an hour off.
+    let minutes = Settings::load(db).await?.priority.interval().minutes();
+    let time: SimpleExpr = Func::cust("date_bin")
+        .arg(Expr::val(format!("{minutes} minutes")).cast_as("interval"))
+        .arg(Expr::col((conversion::Entity, conversion::Column::ConvertedAt)))
+        .arg(Expr::val("2000-01-01T00:00:00Z").cast_as("timestamptz"))
+        .into();
     let zone = Expr::col((conversion::Entity, conversion::Column::ZoneId));
     type Conversions = (String, ConversionStatus, ConversionAction, i64);
     let rows: Vec<Conversions> = facts::<conversion::Entity>(
@@ -466,13 +474,13 @@ pub async fn counts(
         conversion::Column::ZoneId,
     )
     .select_only()
-    .expr_as(key_of(by, time, zone, period.timezone), KEY)
+    .expr_as(key_of(by, time.clone(), zone, period.timezone), KEY)
     .column(conversion::Column::Status)
     .column(conversion::Column::Action)
     .expr_as(conversion::Column::Id.count(), "conversions")
     .filter(condition.clone())
-    .filter(conversion::Column::ConvertedAt.gte(period.start()))
-    .filter(conversion::Column::ConvertedAt.lt(period.end()))
+    .filter(time.clone().gte(period.start()))
+    .filter(time.lt(period.end()))
     .filter(
         Condition::any()
             .add(conversion::Column::Status.eq(ConversionStatus::Pending))
@@ -624,8 +632,6 @@ async fn inventory(
                 .await?
         }
         // Where ads and space meet, only what has met counts.
-        (by, Scope::Website { .. }) if !by.is_inventory() => return Ok(None),
-        (by, Scope::Advertiser { .. }) if by.is_inventory() => return Ok(None),
         (by, _) if by.is_inventory() && is_ads => return Ok(None),
         (by, _) if !by.is_inventory() && is_space => return Ok(None),
         (by, scope) if by.is_inventory() => {
@@ -633,7 +639,8 @@ async fn inventory(
             filter = match scope {
                 Scope::Website { id, .. } => filter.add(website::Column::Id.eq(id)),
                 Scope::Manager { id } => filter.add(website::Column::ManagerId.eq(id)),
-                _ => return Ok(None),
+                // Advertisers have no space of their own, and admins see it by manager.
+                Scope::Advertiser { .. } | Scope::Admin => return Ok(None),
             };
             filter = filter
                 .add_option(query.website.map(|id| website::Column::Id.eq(id)))
@@ -662,7 +669,8 @@ async fn inventory(
             filter = match scope {
                 Scope::Advertiser { id, .. } => filter.add(advertiser::Column::Id.eq(id)),
                 Scope::Manager { id } => filter.add(advertiser::Column::ManagerId.eq(id)),
-                _ => return Ok(None),
+                // Websites have no ads of their own, and admins see them by manager.
+                Scope::Website { .. } | Scope::Admin => return Ok(None),
             };
             filter = filter
                 .add_option(query.advertiser.map(|id| advertiser::Column::Id.eq(id)))

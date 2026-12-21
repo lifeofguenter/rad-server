@@ -8,6 +8,8 @@ import {
   useQueryClient,
   type UseQueryOptions,
 } from "@tanstack/react-query";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { useLocation } from "react-router";
 import { toast } from "sonner";
 
 import type { Current } from "@/api/types/Current";
@@ -148,18 +150,49 @@ export async function refresh(client: QueryClient): Promise<void> {
   await client.invalidateQueries({ predicate: isLoaded });
 }
 
+/**
+ * Shows the error page for what went wrong in another way than the server answered, such as a bug,
+ * as React does for errors while showing a page. Otherwise nobody would see it.
+ */
+export function useCrash(): (error: unknown) => void {
+  const [, setCrashed] = useState<never>();
+  return useCallback((error: unknown) => {
+    setCrashed(() => {
+      throw error;
+    });
+  }, []);
+}
+
+/**
+ * The page somebody is on, while what asks is shown. What follows a change, such as going to what
+ * it made, only happens where it began: a page left meanwhile, or another one of its kind, stays.
+ */
+export function useWhere(): () => string | null {
+  const { pathname } = useLocation();
+  const where = useRef<string | null>(pathname);
+  useEffect(() => {
+    where.current = pathname;
+    return () => {
+      where.current = null;
+    };
+  }, [pathname]);
+  return useCallback(() => where.current, []);
+}
+
 /** A change, after which everything on the screen is loaded again. */
 export function useChange<T, R = void>(
   change: (value: T) => Promise<R>,
   options: { done?: string; onSuccess?: (result: R, value: T) => void; silent?: boolean } = {},
 ) {
   const client = useQueryClient();
-  return useMutation<R, ApiError, T>({
+  const where = useWhere();
+  return useMutation<R, ApiError, T, string | null>({
     mutationFn: change,
-    onSuccess: async (result, value) => {
+    onMutate: where,
+    onSuccess: async (result, value, started) => {
       if (options.done) toast.success(options.done);
       await refresh(client);
-      options.onSuccess?.(result, value);
+      if (where() === started) options.onSuccess?.(result, value);
     },
     onError: (error) => {
       if (!options.silent) toast.error(error.message);

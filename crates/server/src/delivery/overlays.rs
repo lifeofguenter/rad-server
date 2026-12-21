@@ -1,6 +1,6 @@
 //! Ads that appear above a page: in a window of their own, or in a layer.
 
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use axum::extract::State;
 use axum::http::{HeaderValue, StatusCode};
@@ -23,10 +23,12 @@ fn script_value(value: &Value) -> String {
         .replace('\u{2029}', "\\u2029")
 }
 
-/// Script that calls a function expression with the given values.
-fn call(source: &str, arguments: &[Value]) -> String {
+static POPUP_JS: LazyLock<String> = LazyLock::new(|| minify(include_str!("../../assets/popup.js")));
+static LAYER_JS: LazyLock<String> = LazyLock::new(|| minify(include_str!("../../assets/layer.js")));
+
+/// Script that calls a function expression, minified once, with the given values.
+fn call(function: &str, arguments: &[Value]) -> String {
     let arguments: Vec<String> = arguments.iter().map(script_value).collect();
-    let function = minify(source);
     format!("{}({});", function.trim_end().trim_end_matches(';'), arguments.join(","))
 }
 
@@ -71,6 +73,7 @@ pub async fn popup_script(State(app): State<Arc<App>>, mut visitor: Visitor) -> 
         seconds => json!(seconds.trim().parse::<u32>().unwrap_or(0)),
     };
     let mut server = Server::new(&app, &mut visitor);
+    server.own_page = true;
     let served = server.serve(&parts);
     let mut headers = no_store(JAVASCRIPT);
     server.finish(&mut headers).await;
@@ -101,7 +104,7 @@ pub async fn popup_script(State(app): State<Arc<App>>, mut visitor: Visitor) -> 
         "resizable": visitor.flag("resizable"),
         "scrollbars": visitor.flag("scrollbars"),
     });
-    let script = call(include_str!("../../assets/popup.js"), &[json!(url), options]);
+    let script = call(&POPUP_JS, &[json!(url), options]);
     (headers, script).into_response()
 }
 
@@ -213,7 +216,7 @@ pub async fn layer_script(State(app): State<Arc<App>>, mut visitor: Visitor) -> 
     let open = format!("<div id=\"{id}\" style=\"position:fixed;visibility:hidden\"><div>");
     let html = format!("{open}{}</div></div>", served.html);
     script.push_str(&format!("document.write({});\n", js_string(&html)));
-    script.push_str(&call(include_str!("../../assets/layer.js"), &[json!(id), options]));
+    script.push_str(&call(&LAYER_JS, &[json!(id), options]));
     headers.insert(axum::http::header::CONTENT_TYPE, HeaderValue::clone(&JAVASCRIPT));
     (headers, script).into_response()
 }

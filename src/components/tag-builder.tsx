@@ -56,6 +56,7 @@ function OptionRow({ option, value, onChange }: OptionProps) {
             id={id}
             placeholder={placeholder}
             value={value === "" ? null : Number(value)}
+            empty={null}
             onChange={(number) => onChange(number === null ? "" : String(number))}
           />
         )}

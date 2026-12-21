@@ -100,11 +100,11 @@ pub fn split_campaign(
     };
     let total_weight: f64 = outlooks.iter().map(|(banner, outlook)| weight(banner, outlook)).sum();
 
+    // A banner that expects impressions has an open interval and a weight above 0, so its own
+    // weight makes `total_weight` positive and the division below is safe.
     outlooks
         .iter()
-        .filter(|(banner, outlook)| {
-            outlook.impressions > 0.0 && total_weight > 0.0 && banner.targeting.open_at(start)
-        })
+        .filter(|(banner, outlook)| outlook.impressions > 0.0 && banner.targeting.open_at(start))
         .map(|(banner, outlook)| {
             let total = required * weight(banner, outlook) / total_weight;
             let expected = combined_forecast(banner.zones, forecasts, interval)[current];

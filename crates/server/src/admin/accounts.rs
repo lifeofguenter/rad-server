@@ -51,10 +51,10 @@ pub async fn create_account(
     db: &impl ConnectionTrait,
     kind: AccountKind,
     name: &str,
-) -> Result<i64, DbErr> {
+) -> Result<account::Model, DbErr> {
     let row =
         account::ActiveModel { kind: Set(kind), name: Set(name.to_owned()), ..Default::default() };
-    Ok(row.insert(db).await?.id)
+    row.insert(db).await
 }
 
 async fn rename_account(db: &impl ConnectionTrait, id: i64, name: &str) -> Result<(), DbErr> {
@@ -187,15 +187,13 @@ async fn create_manager(
 ) -> Result<Json<Created>, Error> {
     actor.admin()?;
     let db = app.db.begin().await?;
-    let account_id = create_account(&db, AccountKind::Manager, &form.name).await?;
+    let account = create_account(&db, AccountKind::Manager, &form.name).await?;
     let mut row = form.into_active_model();
-    row.account_id = Set(account_id);
+    row.account_id = Set(account.id);
     let row = row.insert(&db).await?;
     audit::record(&db, &actor, manager_subject(&row), None, Some(&row)).await?;
     db.commit().await?;
-    if let Some(account) = account::Entity::find_by_id(account_id).one(&app.db).await? {
-        timezones::detect(&app, &account, browser).await?;
-    }
+    timezones::detect(&app, &account, browser).await?;
     app.publish_change().await;
     Ok(Json(Created { id: row.id }))
 }
@@ -368,10 +366,10 @@ async fn create_advertiser(
     let manager_id = actor.manager()?;
     form.check()?;
     let db = app.db.begin().await?;
-    let account_id = create_account(&db, AccountKind::Advertiser, &form.name).await?;
+    let account = create_account(&db, AccountKind::Advertiser, &form.name).await?;
     let mut row = form.into_active_model();
     row.manager_id = Set(manager_id);
-    row.account_id = Set(account_id);
+    row.account_id = Set(account.id);
     let row = row.insert(&db).await?;
     let owner = actor.advertiser(&db, row.id).await?.owner;
     audit::record(&db, &actor, subject("advertiser", row.id, owner), None, Some(&row)).await?;
@@ -509,7 +507,7 @@ async fn insert_website(
     name: &str,
 ) -> Result<i64, Error> {
     row.manager_id = Set(actor.manager()?);
-    row.account_id = Set(create_account(db, AccountKind::Website, name).await?);
+    row.account_id = Set(create_account(db, AccountKind::Website, name).await?.id);
     let row = row.insert(db).await?;
     let owner = actor.website(db, row.id).await?.owner;
     audit::record(db, actor, subject("website", row.id, owner), None, Some(&row)).await?;
@@ -1042,7 +1040,7 @@ pub async fn add_default_manager(
 ) -> Result<manager::Model, DbErr> {
     let name = "Default manager";
     let row = manager::ActiveModel {
-        account_id: Set(create_account(db, AccountKind::Manager, name).await?),
+        account_id: Set(create_account(db, AccountKind::Manager, name).await?.id),
         name: Set(name.to_owned()),
         status: Set(ManagerStatus::Active),
         email: Set(email.to_owned()),
@@ -1066,7 +1064,7 @@ pub async fn add_administrator(
         .await?;
     let admin = match admin {
         Some(account) => account.id,
-        None => create_account(db, AccountKind::Admin, "Administrator account").await?,
+        None => create_account(db, AccountKind::Admin, "Administrator account").await?.id,
     };
     let manager = match first_manager(db).await? {
         None => Some(add_default_manager(db, new.email).await?.account_id),

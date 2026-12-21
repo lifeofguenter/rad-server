@@ -7,9 +7,9 @@ use common::{Agency, World, eventually, run};
 use redis::AsyncCommands;
 use reoxide_entity::enums::*;
 use reoxide_entity::{
-    account_preference, ad_stat, banner, banner_zone, campaign, conversion, conversion_value,
-    event_log, maintenance_run, priority_history, rule_set, setting, tracker, tracker_variable,
-    upload, zone,
+    account_preference, ad_stat, advertiser, audit_log, banner, banner_zone, campaign, conversion,
+    conversion_value, event_log, maintenance_run, priority_history, rule_set, setting, tracker,
+    tracker_variable, upload, zone,
 };
 use reoxide_server::app::App;
 use reoxide_server::counter::{Event, Key};
@@ -625,6 +625,65 @@ fn a_new_price_is_for_what_comes_after_it() {
     });
 }
 
+/// Counts that the drainer stores while an interval is priced wait for the next run, at the price
+/// of their interval. The drainer is let in at the moment it does the most harm: while maintenance
+/// waits for a row that the test holds.
+#[test]
+fn counts_that_arrive_while_their_interval_is_priced_are_priced_later() {
+    run(async |world| {
+        let agency = world.agency().await;
+        let mut banners = Vec::new();
+        for (kind, rate) in [(RevenueType::Cpm, 10), (RevenueType::Tenancy, 744)] {
+            let campaign = world.campaign(&agency, 0).await;
+            let campaign = update(&world, &campaign, |row| {
+                row.revenue_type = Set(Some(kind));
+                row.revenue = Set(Some(Decimal::from(rate)));
+            });
+            banners.push(world.html_banner(&campaign.await, "ad").await.id);
+        }
+        // Per impression: held while the rate is set, so the late row is not given one.
+        stat(&world, at("09:00:00"), (banners[0], 1), (1000, 0)).await;
+        // A fixed amount: rated already, and held while its rows are counted. An hour later, so
+        // that the first round leaves it alone.
+        stat(&world, at("10:00:00"), (banners[1], 1), (10, 0)).await;
+        let rated = ad_stat::ActiveModel {
+            rate_type: Set(Some(RevenueType::Tenancy)),
+            rate: Set(Some(Decimal::from(744))),
+            ..Default::default()
+        };
+        let rated = ad_stat::Entity::update_many().set(rated);
+        rated.filter(ad_stat::Column::BannerId.eq(banners[1])).exec(&world.db).await.unwrap();
+        for (banner, hour) in [(banners[0], "09:00:00"), (banners[1], "10:00:00")] {
+            let holding = world.db.begin().await.unwrap();
+            let held = ad_stat::Entity::find().filter(ad_stat::Column::BannerId.eq(banner));
+            held.lock_exclusive().one(&holding).await.unwrap().unwrap();
+            let db = world.db.clone();
+            let settings = Settings::default();
+            let until = at(hour) + Duration::hours(1);
+            let pricing = tokio::spawn(async move {
+                maintenance::revenue::calculate(&db, &settings, until).await
+            });
+            waits_for_lock(&world).await;
+            stat(&world, at(hour), (banner, 2), (500, 0)).await;
+            holding.commit().await.unwrap();
+            pricing.await.unwrap().unwrap();
+            let late = ad_stat::Entity::find()
+                .filter(ad_stat::Column::BannerId.eq(banner))
+                .filter(ad_stat::Column::ZoneId.eq(2));
+            let late = late.one(&world.db).await.unwrap().unwrap();
+            assert!(!late.priced && late.rate.is_none(), "the late row is still open: {late:?}");
+        }
+
+        let settings = Settings::default();
+        maintenance::revenue::calculate(&world.db, &settings, at("11:00:00")).await.unwrap();
+        let of = |index: usize, zone: i64, amount: &str| (banners[index], zone, amount.to_owned());
+        let expected = [of(0, 1, "10"), of(0, 2, "5"), of(1, 1, "0.5"), of(1, 2, "0.5")];
+        assert_eq!(revenue(&world).await, expected, "the hour of the fixed amount is booked once");
+        let rows = ad_stat::Entity::find().all(&world.db).await.unwrap();
+        assert!(rows.iter().all(|row| row.priced && row.rate.is_some()), "{rows:?}");
+    });
+}
+
 #[test]
 fn campaigns_that_compete_by_ecpm_start_without_a_weight() {
     run(async |world| {
@@ -1087,6 +1146,38 @@ fn a_campaign_paused_while_maintenance_stops_it_stays_paused() {
         stopping.await.unwrap().unwrap();
         assert_eq!(status(&world, &campaign).await, CampaignStatus::Paused);
         assert_eq!(event_log::Entity::find().count(&world.db).await.unwrap(), 0, "nobody is told");
+    });
+}
+
+#[test]
+fn a_campaign_moved_while_maintenance_stops_it_is_logged_for_its_new_advertiser() {
+    run(async |world| {
+        let (agency, other) = (world.agency().await, world.agency().await);
+        let campaign = world.campaign(&agency, 0).await;
+        let ended = update(&world, &campaign, |row| row.ends_at = Set(Some(at("09:00:00"))));
+        let campaign = ended.await;
+        // Somebody moves it to another advertiser and deletes the old one, and is not done yet when
+        // maintenance gets to it.
+        let moving = world.db.begin().await.unwrap();
+        let row = campaign::Entity::find_by_id(campaign.id).lock_exclusive().one(&moving).await;
+        let mut row = row.unwrap().unwrap().into_active_model();
+        row.advertiser_id = Set(other.advertiser.id);
+        row.update(&moving).await.unwrap();
+        advertiser::Entity::delete_by_id(agency.advertiser.id).exec(&moving).await.unwrap();
+        let db = world.db.clone();
+        let stopping =
+            tokio::spawn(async move { maintenance::campaigns::update(&db, at("10:00:10")).await });
+        waits_for_lock(&world).await;
+        moving.commit().await.unwrap();
+        stopping.await.unwrap().unwrap();
+        assert_eq!(status(&world, &campaign).await, CampaignStatus::Expired);
+        let log = audit_log::Entity::find().all(&world.db).await.unwrap();
+        let owners: Vec<_> = log
+            .iter()
+            .map(|row| (row.account_id, row.advertiser_account_id, row.parent_id))
+            .collect();
+        let new = (other.manager.account_id, Some(other.advertiser.account_id));
+        assert_eq!(owners, [(new.0, new.1, Some(other.advertiser.id))]);
     });
 }
 

@@ -1,8 +1,8 @@
 //! Counts views, clicks and conversions.
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::collections::HashSet;
+use std::sync::{Arc, LazyLock};
 
 use axum::extract::rejection::RawFormRejection;
 use axum::extract::{RawForm, State};
@@ -131,10 +131,12 @@ pub async fn click(
     let mut headers = no_store();
     let given = visitor.params.get("u").map(String::as_str).filter(|url| !url.is_empty());
     let validity = settings.delivery.click_url_validity;
-    // Our own address for the ad needs no signature, unless it is meant to expire. Any other one
-    // does, or the server would redirect anybody anywhere.
-    let mut is_static = false;
-    if given.is_some() || validity > 0 {
+    // What the server signs is only taken with its signature. The rest needs none, as in Revive,
+    // unless clicks are meant to expire, as links in emails and image tags cannot carry one. Any
+    // other destination needs one, or the server would redirect anybody anywhere.
+    let is_signed_address = ["b", "z", "s"].iter().any(|name| visitor.params.contains_key(*name));
+    let mut is_static = !is_signed_address;
+    if given.is_some() || is_signed_address || validity > 0 {
         // Images in emails and on pages are static, so their clicks cannot carry a signature.
         let is_image = given.is_none() && !visitor.param("n").is_empty();
         let zone = visitor.id("zoneid").and_then(|id| catalog.zones.get(&id));
@@ -162,7 +164,11 @@ pub async fn click(
     let Some(ad) = ad.filter(|ad| ad.active || !settings.logging.block_inactive) else {
         return (StatusCode::NOT_FOUND, headers).into_response();
     };
-    let zone_id = known_zone(&visitor, zone_id);
+    // Without a signature, nothing says that the zone showed the ad, unless it has it.
+    let zone_id = match catalog.zones.get(&zone_id) {
+        Some(zone) if !is_static || zone.pool.iter().any(|entry| entry.ad.id == ad.id) => zone_id,
+        _ => 0,
+    };
 
     let wants_count = settings.logging.clicks && visitor.param("log") != "no";
     let is_click = matches!(method, Method::GET | Method::POST);
@@ -186,8 +192,9 @@ pub async fn click(
     let destination = match given {
         Some(url) => Some(url.to_owned()),
         None => {
+            // Nobody signed what this request says: it may fill in the rest of the address.
             let placement = Placement { zone_id, website_id, ..placement(&visitor, "") };
-            own_destination(&app, &ad, &placement)
+            Addresses::of(&app).renderer(&app).destination(&ad, &placement)
         }
     };
     match destination.and_then(|url| redirect_target(&url, &visitor, &fields)) {
@@ -209,22 +216,6 @@ fn is_repeated(visitor: &Visitor, ad: &Ad) -> bool {
 /// second included, as in Revive's `MAX_Delivery_log_isClickBlocked`.
 fn is_blocked(last: Option<i64>, block: i64, now: i64) -> bool {
     block > 0 && last.is_some_and(|last| now <= last + block)
-}
-
-/// Where the ad itself leads. Nobody signed what this request says, so it may fill in the rest of
-/// the address, but not decide whose it is.
-fn own_destination(app: &App, ad: &Ad, placement: &Placement) -> Option<String> {
-    let addresses = Addresses::of(app);
-    let renderer = addresses.renderer(app);
-    let nothing = HashMap::new();
-    let blank =
-        Placement { source: "", page_url: "", referrer: "", params: &nothing, ..*placement };
-    let (url, fixed) = (renderer.destination(ad, placement), renderer.destination(ad, &blank));
-    let owner = |address: &str| {
-        let url = url::Url::parse(address).ok().filter(|url| !url.cannot_be_a_base())?;
-        Some(url[..url::Position::BeforePath].to_owned())
-    };
-    (url == fixed || owner(&url).is_some_and(|it| Some(it) == owner(&fixed))).then_some(url)
 }
 
 /// Adds the parameters and form fields that are not ours, so that pages can pass something on to
@@ -454,14 +445,16 @@ fn collect_script(app: &App, tracker: &Tracker, reported: Option<(i64, Uuid)>) -
         format!("{}/d/values?trackerid={tracker_id}&conversion={key}", app.options.delivery_url)
     });
     let code = tracker.append_codes.join("\n");
-    let script = minify(include_str!("../../assets/conversion.js"));
     format!(
         "{}({},[{readers}],{});",
-        script.trim_end().trim_end_matches(';'),
+        CONVERSION_JS.trim_end().trim_end_matches(';'),
         report.map_or("null".into(), |url| js_string(&url)),
         js_string(&code),
     )
 }
+
+static CONVERSION_JS: LazyLock<String> =
+    LazyLock::new(|| minify(include_str!("../../assets/conversion.js")));
 
 /// Values a conversion script has read from the page.
 pub async fn conversion_values(

@@ -58,6 +58,7 @@ const VARIABLE_OPS = {
 
 // The names the server finds in user agents.
 const BROWSERS = [
+  "BlackBerry",
   "Chrome",
   "Edge",
   "Firefox",
@@ -76,6 +77,7 @@ const SYSTEMS = [
   "BlackBerry",
   "Chrome OS",
   "iOS",
+  "KaiOS",
   "Linux",
   "macOS",
   "Windows",
@@ -402,10 +404,8 @@ function RuleFields({ rule, onChange }: FieldsProps) {
       );
     case "day": {
       const start = preferences.week_start_day;
-      const days = WEEKDAYS.map((_, index): [number, string] => {
-        const day = (index + start) % 7;
-        return [day, WEEKDAYS[day] ?? ""];
-      });
+      const all = [...WEEKDAYS.entries()];
+      const days = [...all.slice(start), ...all.slice(0, start)];
       return (
         <>
           <Line>

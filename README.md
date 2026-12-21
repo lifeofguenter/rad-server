@@ -22,7 +22,7 @@ on the page at <http://localhost:8094>.
 
 ## Develop
 
-Needs Rust, Node.js 24 and Docker.
+Needs Rust, Node.js 26 and Docker.
 
 ```sh
 cp .env.example .env
@@ -45,5 +45,3 @@ npx playwright install && npm run test:browser
 - [Configuration](docs/configuration.md) for production. Images are at `ghcr.io/lifeofguenter/reoxide-adserver`.
   The binaries of a release need Ubuntu 24.04, Debian 13 or newer.
 - [Differences from Revive](docs/differences-from-revive.md)
-
-To release, set the version in `Cargo.toml` and push a tag such as `v0.1.0`.

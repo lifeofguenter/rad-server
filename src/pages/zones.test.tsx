@@ -1,5 +1,5 @@
 import { screen, waitFor, within } from "@testing-library/react";
-import { describe, expect, test } from "vitest";
+import { describe, expect, test, vi } from "vitest";
 
 import type { Current } from "@/api/types/Current";
 import type { ProbableBanner } from "@/api/types/ProbableBanner";
@@ -7,6 +7,7 @@ import type { ZoneBanner } from "@/api/types/ZoneBanner";
 import type { ZoneCampaign } from "@/api/types/ZoneCampaign";
 import type { ZoneItem } from "@/api/types/ZoneItem";
 import type { ZoneView } from "@/api/types/ZoneView";
+import { api } from "@/lib/api";
 import { answer, MANAGER, open, refusal } from "@/test/app";
 
 const ZONE: ZoneView = {
@@ -123,6 +124,21 @@ describe("zones of a website", () => {
     await user.click(screen.getByRole("button", { name: "Delete" }));
     expect(await screen.findByText("The database is away")).toBeVisible();
     expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
+    expect(sent.some(({ method }) => method === "DELETE")).toBe(false);
+  });
+
+  test("are not deleted, and the error page is shown, when finding out goes wrong here", async () => {
+    const sent = answer({ "GET /session": MANAGER, "GET /zones": [item(1, "Top")] });
+    const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+    const bug = new TypeError("Cannot read the usage");
+    const get = api.get;
+    vi.spyOn(api, "get").mockImplementation(((path: string) =>
+      path.endsWith("/usage") ? Promise.reject(bug) : get(path)) as typeof api.get);
+    const { user } = open("/zones");
+    await user.click(await screen.findByRole("checkbox", { name: "Top" }));
+    await user.click(screen.getByRole("button", { name: "Delete" }));
+    expect(await screen.findByText("This page could not be shown")).toBeVisible();
+    expect(logged.mock.calls.flat(), "the error is logged").toContain(bug);
     expect(sent.some(({ method }) => method === "DELETE")).toBe(false);
   });
 });
@@ -307,7 +323,10 @@ describe("advanced settings of a zone", () => {
       append_always: true,
     });
     await user.selectOptions(chain, "None");
-    await user.click(screen.getByRole("button", { name: "Save changes" }));
+    const save = screen.getByRole("button", { name: "Save changes" });
+    // The first save is over once the form has what the server made of it.
+    await waitFor(() => expect(save).toBeEnabled());
+    await user.click(save);
     await waitFor(() => expect(sent.filter(({ method }) => method === "PUT")).toHaveLength(2));
     expect(sent.findLast(({ method }) => method === "PUT")?.body).toMatchObject({ chain_zone_id: null });
   });
@@ -436,12 +455,13 @@ describe("probability of the banners of a zone", () => {
     campaign_weight: 2,
     weight: 3,
     has_rules: false,
-    has_caps: false,
+    banner_caps: false,
+    campaign_caps: false,
     ...more,
   });
   const BANNERS = [
     probable(1, "Always first", { priority: -1, probability: null, has_rules: true }),
-    probable(2, "Booked", { priority: 5, probability: 0.25, has_caps: true }),
+    probable(2, "Booked", { priority: 5, probability: 0.25, banner_caps: true, campaign_caps: true }),
     probable(3, "Filler", { priority: 0, probability: 0.75 }),
     probable(4, "Cheaper filler", { priority: 0, probability: 0.25, weight: 9 }),
   ];
@@ -453,7 +473,9 @@ describe("probability of the banners of a zone", () => {
     expect(override.getByRole("link", { name: "Rules" })).toHaveAttribute("href", "/banners/1/rules");
     expect(override.getByRole("row", { name: /Always first/ })).toHaveTextContent("-");
     const contract = within(screen.getByRole("table", { name: "Contract, priority 5/10" }));
-    expect(contract.getByRole("link", { name: "Caps" })).toHaveAttribute("href", "/banners/2/advanced");
+    // Caps are among the delivery options of the banner, or set on its campaign.
+    expect(contract.getByRole("link", { name: "Caps" })).toHaveAttribute("href", "/banners/2/rules");
+    expect(contract.getByRole("link", { name: "Campaign caps" })).toHaveAttribute("href", "/campaigns/7");
     expect(contract.getByRole("cell", { name: "25.00%" })).toBeVisible();
     expect(contract.getByRole("cell", { name: "3" })).toBeVisible();
     const remnant = within(screen.getByRole("table", { name: "Remnant" }));
@@ -563,7 +585,8 @@ describe("the levels of a zone", () => {
       campaign_weight: 1,
       weight: 1,
       has_rules: false,
-      has_caps: false,
+      banner_caps: false,
+      campaign_caps: false,
     });
     answer({
       ...ZONE_PAGE,

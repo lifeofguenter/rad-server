@@ -1,5 +1,5 @@
-import { useQueryClient } from "@tanstack/react-query";
-import { type ComponentProps, type ReactNode, useEffect, useId, useRef, useState } from "react";
+import { notifyManager, useQueryClient } from "@tanstack/react-query";
+import { type ComponentProps, type ReactNode, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import {
   Controller,
   type DefaultValues,
@@ -7,6 +7,7 @@ import {
   type FieldValues,
   FormProvider,
   get,
+  set,
   useForm,
   useFormContext,
   type UseFormReturn,
@@ -20,12 +21,13 @@ import {
   Input,
   LinesInput,
   NumberInput,
+  type NumberProps,
   Radio,
   Select,
   Textarea,
 } from "@/components/ui/controls";
 import { DateInput } from "@/components/ui/date-input";
-import { ApiError, refresh } from "@/lib/api";
+import { ApiError, refresh, useCrash, useWhere } from "@/lib/api";
 import { cn } from "@/lib/utils";
 
 type FormProps<T extends FieldValues, R> = {
@@ -46,43 +48,107 @@ function fieldOf(name: string): string | undefined {
   return names.find((field) => field === name) ?? names.find((field) => field.endsWith(`.${name}`));
 }
 
+type Change = [path: string, value: unknown];
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  Object.prototype.toString.call(value) === "[object Object]";
+
+/** A copy that can be changed without changing the original. Files stay what they are. */
+const copyOf = (value: unknown): unknown =>
+  Array.isArray(value)
+    ? value.map(copyOf)
+    : isRecord(value)
+      ? Object.fromEntries(Object.entries(value).map(([key, item]) => [key, copyOf(item)]))
+      : value;
+
+/** Where `after` differs from `before`: field by field, and item by item in lists of the same length. */
+function changesOf(before: unknown, after: unknown, path = ""): Change[] {
+  const isList = Array.isArray(before) && Array.isArray(after) && before.length === after.length;
+  if (isList || (isRecord(before) && isRecord(after))) {
+    return Object.entries(after as object).flatMap(([key, value]: [string, unknown]) =>
+      changesOf((before as Record<string, unknown>)[key], value, path ? `${path}.${key}` : key),
+    );
+  }
+  return Object.is(before, after) ? [] : [[path, after]];
+}
+
 /** A form whose problems are found by the server, and shown next to the field they are about. */
 export function ApiForm<T extends FieldValues, R>(props: FormProps<T, R>) {
   const { values, save, onSaved, done = "Saved", submit = "Save changes", cancel } = props;
   const client = useQueryClient();
+  const where = useWhere();
+  const crash = useCrash();
   const form = useForm<T>({ defaultValues: values as DefaultValues<T> });
   const { isDirty, isSubmitting } = form.formState;
-  // What was changed elsewhere is taken over, unless somebody is at work here.
-  const latest = JSON.stringify(values);
-  const shown = useRef(latest);
+  // From the click until the form has what the server made of it. `isSubmitting` ends earlier, as
+  // the form is reset to what was saved before that is loaded again.
+  const [saving, setSaving] = useState(false);
+  const busy = isSubmitting || saving;
+  // What the form shows where nothing has been changed here.
+  const base = useRef<unknown>(values);
+  /** Shows `next`, with what has been changed here on top. */
+  const restart = (next: T, changes: Change[]) => {
+    base.current = next;
+    form.reset(next as DefaultValues<T>);
+    for (const [path, value] of changes) {
+      form.setValue(path as FieldPath<T>, value as T[FieldPath<T>], { shouldDirty: true });
+    }
+  };
+  // What was changed elsewhere is taken over, except where somebody has changed it here.
+  const latest = useRef(values);
+  useLayoutEffect(() => {
+    latest.current = values;
+  });
+  const shown = useRef(JSON.stringify(values));
+  const takeOver = () => {
+    const next = JSON.stringify(latest.current);
+    if (shown.current === next) return;
+    shown.current = next;
+    restart(latest.current, changesOf(base.current, form.getValues()));
+  };
   useEffect(() => {
-    if (shown.current === latest || isDirty || isSubmitting) return;
-    shown.current = latest;
-    form.reset(values as DefaultValues<T>);
-  }, [latest, isDirty, isSubmitting, form, values]);
+    if (!busy) takeOver();
+  });
   const [problem, setProblem] = useState<string[]>([]);
   const element = useRef<HTMLFormElement>(null);
   useEffect(() => {
     // Fields are only marked once the problem has been rendered.
     if (problem.length > 0) element.current?.querySelector<HTMLElement>("[aria-invalid=true]")?.focus();
   }, [problem]);
-  const onSubmit = form.handleSubmit(async (values) => {
-    setProblem([]);
+  const send = async (values: T) => {
+    setSaving(true);
     try {
-      const result = await save(values as T);
-      const typed = form.getValues();
-      form.reset(values as T);
-      for (const name of Object.keys(typed) as FieldPath<T>[]) {
-        // Typed while it was being saved, so this is still to be done.
-        if (JSON.stringify(typed[name]) !== JSON.stringify(values[name as keyof typeof values])) {
-          form.setValue(name, typed[name], { shouldDirty: true });
-        }
+      await sendNow(values);
+    } finally {
+      setSaving(false);
+    }
+  };
+  const sendNow = async (values: T) => {
+    setProblem([]);
+    const started = where();
+    try {
+      const result = await save(values);
+      // Typed while it was being saved, so this is still to be done.
+      const typed = changesOf(values, form.getValues());
+      const saved = copyOf(values) as T;
+      // Passwords and files are not kept once they are saved.
+      const secrets = element.current?.querySelectorAll<HTMLInputElement>("input[type=password], input[type=file]");
+      for (const input of secrets ?? []) {
+        if (typed.some(([path]) => path === input.name)) continue;
+        set(saved, input.name, input.type === "file" ? null : "");
+        input.value = "";
       }
+      restart(saved, typed);
       if (done) toast.success(done);
       await refresh(client);
-      onSaved?.(result, values as T);
+      // What the server made of it reaches this form in TanStack's next batch. Until it is here, a
+      // second save would send new rows without the ids they were given.
+      await new Promise((resolve) => notifyManager.schedule(() => resolve(null)));
+      takeOver();
+      // Unless somebody has gone elsewhere meanwhile.
+      if (where() === started) onSaved?.(result, values);
     } catch (error) {
-      if (!(error instanceof ApiError)) throw error;
+      if (!(error instanceof ApiError)) return crash(error);
       const { message, fields } = error.problem;
       const elsewhere: string[] = [];
       for (const [name, text] of Object.entries(fields)) {
@@ -96,10 +162,10 @@ export function ApiForm<T extends FieldValues, R>(props: FormProps<T, R>) {
       }
       setProblem([message, ...elsewhere]);
     }
-  });
+  };
   return (
     <FormProvider {...form}>
-      <form ref={element} onSubmit={(event) => void onSubmit(event)} noValidate>
+      <form ref={element} onSubmit={(event) => void form.handleSubmit(send)(event)} noValidate>
         {problem.length > 0 && (
           <Notice kind="error">
             {problem.map((line) => (
@@ -113,7 +179,7 @@ export function ApiForm<T extends FieldValues, R>(props: FormProps<T, R>) {
         {!props.disabled && (
           <div className="sticky bottom-0 z-10 flex flex-wrap items-center justify-end gap-3 bg-background/95 py-4 in-[[role=dialog]]:bg-card/95">
             {typeof cancel === "function" ? cancel(isDirty) : cancel}
-            <Button type="submit" variant="primary" className="min-w-36" busy={isSubmitting}>
+            <Button type="submit" variant="primary" className="min-w-36" busy={busy}>
               {submit}
             </Button>
           </div>
@@ -225,7 +291,7 @@ export function AreaRow({ name, label, required, code, rows }: FieldProps & { co
 }
 
 type NumberRowProps = FieldProps &
-  Pick<ComponentProps<typeof NumberInput>, "min" | "max" | "decimals" | "placeholder"> & {
+  Pick<NumberProps<number | null>, "min" | "max" | "decimals" | "placeholder"> & {
     /** Can be left empty. Otherwise an empty box is the least there can be. */
     optional?: boolean;
   };
@@ -234,7 +300,10 @@ export function NumberField({
   name,
   label,
   ...limits
-}: { name: string; label: string } & Pick<ComponentProps<typeof NumberInput>, "min" | "max" | "decimals" | "disabled" | "className" | "placeholder">) {
+}: { name: string; label: string } & Pick<
+  NumberProps<number | null>,
+  "min" | "max" | "decimals" | "disabled" | "className" | "placeholder"
+>) {
   const { control } = useFormContext();
   const field = useField(name);
   return (
@@ -243,7 +312,15 @@ export function NumberField({
         name={name}
         control={control}
         render={({ field: { ref, value, ...input } }) => (
-          <NumberInput {...limits} {...input} {...field.control} ref={ref} value={value ?? null} aria-label={label} />
+          <NumberInput
+            {...limits}
+            {...input}
+            {...field.control}
+            ref={ref}
+            value={value ?? null}
+            empty={null}
+            aria-label={label}
+          />
         )}
       />
       {field.error}
@@ -454,7 +531,7 @@ export function DurationRow({ name, label }: FieldProps) {
                       aria-describedby={field.control["aria-describedby"]}
                       value={amount}
                       empty={0}
-                      onChange={(next) => onChange(total + ((next ?? 0) - amount) * unit.seconds)}
+                      onChange={(next) => onChange(total + (next - amount) * unit.seconds)}
                     />
                     <span className="text-muted-foreground">{unit.label}</span>
                   </label>

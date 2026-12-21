@@ -3,17 +3,19 @@
 mod common;
 
 use common::{
-    Answer, Client, PASSWORD, Server, World, app_code, app_code_at, app_step, password_of, run,
+    Answer, Client, PASSWORD, Server, World, app_code, app_code_at, app_step, eventually,
+    password_of, run, waiting_for_locks,
 };
 use redis::AsyncCommands;
 use reoxide_entity::enums::AccountKind;
-use reoxide_entity::{audit_log, authenticator_app, passkey, recovery_code, user};
+use reoxide_entity::{audit_log, authenticator_app, passkey, recovery_code, setting, user};
 use reoxide_server::admin::accounts::reset_second_factor_of;
 use reoxide_server::admin::factors;
-use reoxide_server::admin::passwords::digest;
+use reoxide_server::admin::passwords::{self, digest};
+use sea_orm::ActiveValue::{Set, Unchanged};
 use sea_orm::{
-    ConnectionTrait, DbBackend, EntityTrait, PaginatorTrait, QueryOrder, Statement,
-    TransactionTrait,
+    ConnectionTrait, DatabaseTransaction, DbBackend, EntityTrait, PaginatorTrait, QueryOrder,
+    QuerySelect, Statement, TransactionTrait,
 };
 use serde_json::{Value, json};
 use url::Url;
@@ -486,6 +488,114 @@ fn only_one_of_two_gets_to_set_up_the_first_factor() {
     });
 }
 
+/// Confirms anna's first app while somebody else has changed her and not saved yet.
+async fn set_up_while(
+    world: &World,
+    server: &Server,
+    id: i64,
+    change: impl AsyncFnOnce(&DatabaseTransaction),
+) -> Answer {
+    let client = Client::new(server);
+    client.post("/session", password_of("anna")).await.ok();
+    let confirm = json!({ "code": app_code(&app_of(&client).await, 0) });
+    let other = world.db.begin().await.unwrap();
+    user::Entity::find_by_id(id).lock_exclusive().one(&other).await.unwrap();
+    change(&other).await;
+    let confirming = client.put("/session/new-factor/app", confirm);
+    let saved = async {
+        eventually(async || (waiting_for_locks(world).await == 1).then_some(())).await;
+        other.commit().await.unwrap();
+    };
+    tokio::join!(confirming, saved).0
+}
+
+#[test]
+fn a_change_of_the_user_in_the_meantime_ends_the_setup_of_the_first_factor() {
+    run(async |world: World| {
+        let id = anna(&world).await;
+        world.postpone_maintenance().await;
+        let server = world.serve().await;
+        // Somebody sets her password again.
+        let password = async |db: &DatabaseTransaction| {
+            let hash = passwords::hash(PASSWORD.as_str()).await.unwrap();
+            let row = user::ActiveModel {
+                id: Unchanged(id),
+                password_hash: Set(Some(hash)),
+                ..Default::default()
+            };
+            user::Entity::update(row).exec(db).await.unwrap();
+        };
+        set_up_while(&world, &server, id, password).await.fails(401);
+        // Somebody else who knows the password sets up an app first.
+        let app = async |db: &DatabaseTransaction| {
+            let row = authenticator_app::ActiveModel {
+                user_id: Set(id),
+                secret: Set(vec![0; 20]),
+                last_step: Set(0),
+                created_at: Set(chrono::Utc::now()),
+            };
+            authenticator_app::Entity::insert(row).exec_without_returning(db).await.unwrap();
+        };
+        set_up_while(&world, &server, id, app).await.fails(401);
+        assert_eq!(recovery_code::Entity::find().count(&world.db).await.unwrap(), 0);
+        server.stop(&world).await;
+    });
+}
+
+#[test]
+fn of_two_requests_that_finish_the_same_login_one_gets_the_session() {
+    run(async |world: World| {
+        let id = anna(&world).await;
+        world.postpone_maintenance().await;
+        let server = world.serve().await;
+        let client = Client::new(&server);
+        client.post("/session", password_of("anna")).await.ok();
+        let key = app_of(&client).await;
+        let codes = client.put("/session/new-factor/app", json!({ "code": app_code(&key, 0) }));
+        let codes = codes.await.ok();
+        client.post("/session/new-factor", json!({})).await.ok();
+
+        let client = Client::new(&server);
+        client.post("/session", password_of("anna")).await.ok();
+        // The code of the app waits to be used up. Meanwhile a recovery code finishes the login.
+        let holding = world.db.begin().await.unwrap();
+        authenticator_app::Entity::find_by_id(id).lock_exclusive().one(&holding).await.unwrap();
+        let by_app = client.post("/session/second-factor", code(&key, 1));
+        let by_recovery = async {
+            eventually(async || (waiting_for_locks(&world).await == 1).then_some(())).await;
+            let recovery = json!({ "kind": "recovery_code", "code": codes["codes"][0] });
+            let answer = client.post("/session/second-factor", recovery).await;
+            holding.commit().await.unwrap();
+            answer
+        };
+        let (by_app, by_recovery) = tokio::join!(by_app, by_recovery);
+        by_recovery.ok();
+        by_app.fails(401);
+        client.get("/session").await.ok();
+        server.stop(&world).await;
+    });
+}
+
+#[test]
+fn a_name_too_long_for_a_qr_code_is_an_error() {
+    run(async |world: World| {
+        anna(&world).await;
+        // Far longer than the settings take, as only a hand in the database can write it.
+        let name = "x".repeat(3000);
+        let interface = setting::ActiveModel {
+            name: Set("interface".into()),
+            value: Set(json!({ "application_name": name })),
+        };
+        setting::Entity::insert(interface).exec_without_returning(&world.db).await.unwrap();
+        let server = world.serve().await;
+        let client = Client::new(&server);
+        client.post("/session", password_of("anna")).await.ok();
+        client.post("/session/new-factor/app", json!({})).await.fails(500);
+        assert!(common::LOG.lock().contains("no QR code: data too long"));
+        server.stop(&world).await;
+    });
+}
+
 #[test]
 fn sessions_from_before_the_second_factor_are_over() {
     run(async |world: World| {
@@ -571,7 +681,7 @@ fn recovery_codes_work_once_and_are_nowhere_to_read() {
 
         // New ones replace all old ones.
         client.post("/me/recovery-codes", json!({ "current_password": "x" })).await.fails(422);
-        let password = json!({ "current_password": PASSWORD });
+        let password = json!({ "current_password": PASSWORD.as_str() });
         let new = client.post("/me/recovery-codes", password).await.ok();
         assert_eq!(new["codes"].as_array().unwrap().len(), 10);
         assert_eq!(use_code(&codes[2]).await.1, 422);
@@ -622,7 +732,7 @@ fn changes_need_the_password_and_end_other_sessions() {
         let client = Client::new(&server);
         first_login(&client, &mut device, "anna").await;
         let wrong = json!({ "current_password": "wrong", "name": "x" });
-        let right = json!({ "current_password": PASSWORD });
+        let right = json!({ "current_password": PASSWORD.as_str() });
         let shown = client.get("/me/second-factor").await.ok();
         let first = format!("/me/passkeys/{}", shown["passkeys"][0]["id"]);
         for path in ["/me/passkeys/options", "/me/app", "/me/recovery-codes"] {
@@ -663,7 +773,7 @@ fn changes_need_the_password_and_end_other_sessions() {
         client.post("/me/passkeys", new.clone()).await.ok();
         other.get("/session").await.fails(401);
         client.post("/me/passkeys", new).await.fails(409);
-        let name = json!({ "name": " Phone ", "current_password": PASSWORD });
+        let name = json!({ "name": " Phone ", "current_password": PASSWORD.as_str() });
         let shown = client.get("/me/second-factor").await.ok();
         assert_eq!(shown["passkeys"][1]["name"], "Passkey");
         let second = format!("/me/passkeys/{}", shown["passkeys"][1]["id"]);
@@ -693,7 +803,8 @@ fn a_session_that_ends_during_a_change_does_not_come_back() {
         // An administrator resets the second factor, and has not finished yet.
         let reset = world.db.begin().await.unwrap();
         factors::reset(&reset, id).await.unwrap();
-        let change = client.post("/me/recovery-codes", json!({ "current_password": PASSWORD }));
+        let change =
+            client.post("/me/recovery-codes", json!({ "current_password": PASSWORD.as_str() }));
         let finish = async {
             // The change has to have come as far as the lock. No builder knows this table.
             let waiting = "SELECT 1 FROM pg_stat_activity \
@@ -723,7 +834,7 @@ fn passkeys_of_others_are_out_of_reach() {
         let hers = passkey::Entity::find().one(&world.db).await.unwrap().unwrap();
         let ben = Client::login(&server, "ben").await;
         let path = format!("/me/passkeys/{}", hers.id);
-        let form = json!({ "name": "Mine", "current_password": PASSWORD });
+        let form = json!({ "name": "Mine", "current_password": PASSWORD.as_str() });
         ben.put(&path, form.clone()).await.fails(404);
         ben.delete_with(&path, form).await.fails(404);
         assert_eq!(passkey::Entity::find().one(&world.db).await.unwrap().unwrap(), hers);
@@ -741,7 +852,7 @@ fn the_password_cannot_be_guessed_in_the_preferences() {
         for _ in 0..10 {
             client.put("/me/email", wrong.clone()).await.fails(422);
         }
-        let right = json!({ "current_password": PASSWORD });
+        let right = json!({ "current_password": PASSWORD.as_str() });
         client.post("/me/recovery-codes", right).await.fails(429);
         server.stop(&world).await;
     });
@@ -827,7 +938,7 @@ fn an_app_stays_while_the_passkeys_cannot_be_used_here() {
             ..Default::default()
         };
         laptop.insert(&world.db).await.unwrap();
-        let remove = json!({ "current_password": PASSWORD });
+        let remove = json!({ "current_password": PASSWORD.as_str() });
         let problem = client.delete_with("/me/app", remove).await.fails(409);
         assert_eq!(problem["message"], "The last second factor cannot be removed");
         server.stop(&world).await;
@@ -874,7 +985,7 @@ fn an_app_can_go_while_a_passkey_is_left() {
         let mut device = Device::new();
         let client = Client::new(&server);
         first_login(&client, &mut device, "anna").await;
-        let right = json!({ "current_password": PASSWORD });
+        let right = json!({ "current_password": PASSWORD.as_str() });
         let key = client.post("/me/app", right.clone()).await.ok()["key"].clone();
         let code = json!({ "code": app_code(key.as_str().unwrap(), 0) });
         client.put("/me/app", code).await.ok();

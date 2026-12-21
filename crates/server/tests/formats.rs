@@ -2,6 +2,8 @@
 
 mod common;
 
+use std::collections::BTreeMap;
+
 use chrono::{DateTime, Utc};
 use common::{World, browser, run};
 use reoxide_entity::enums::*;
@@ -41,12 +43,27 @@ async fn video_zone(world: &World, agency: &common::Agency) -> zone::Model {
     row.update(&world.db).await.unwrap()
 }
 
+/// Banner, zone, impressions and clicks, whichever operation interval they fell into: one can end
+/// between two requests of a test.
 async fn impressions(world: &World) -> Vec<(i64, i64, i64, i64)> {
-    let rows = ad_stat::Entity::find().all(&world.db).await.unwrap();
-    let mut rows: Vec<_> =
-        rows.iter().map(|r| (r.banner_id, r.zone_id, r.impressions, r.clicks)).collect();
-    rows.sort_unstable();
-    rows
+    let mut totals = BTreeMap::<_, (i64, i64)>::new();
+    for row in ad_stat::Entity::find().all(&world.db).await.unwrap() {
+        let total = totals.entry((row.banner_id, row.zone_id)).or_default();
+        *total = (total.0 + row.impressions, total.1 + row.clicks);
+    }
+    totals
+        .into_iter()
+        .map(|((banner, zone), (views, clicks))| (banner, zone, views, clicks))
+        .collect()
+}
+
+/// How often each event of a video player came, in any operation interval.
+async fn video_events(world: &World) -> Vec<(String, i64)> {
+    let mut totals = BTreeMap::<_, i64>::new();
+    for row in video_stat::Entity::find().all(&world.db).await.unwrap() {
+        *totals.entry(row.event).or_default() += row.count;
+    }
+    totals.into_iter().collect()
 }
 
 #[test]
@@ -103,10 +120,8 @@ fn a_player_shows_a_video_and_reports_back() {
         server.stop(&world).await;
         let expected = [(companion.id, 0, 1, 0), (banner.id, zone.id, 1, 1)];
         assert_eq!(impressions(&world).await, expected);
-        let events = video_stat::Entity::find().all(&world.db).await.unwrap();
-        let mut events: Vec<_> = events.iter().map(|row| (row.event.as_str(), row.count)).collect();
-        events.sort_unstable();
-        assert_eq!(events, [("firstquartile", 2), ("start", 1)], "the forged event is ignored");
+        let expected = [("firstquartile".to_owned(), 2), ("start".to_owned(), 1)];
+        assert_eq!(video_events(&world).await, expected, "the forged event is ignored");
     });
 }
 
@@ -201,7 +216,7 @@ fn overlays_and_ads_of_other_networks() {
         row.update(&world.db).await.unwrap();
         let network = json!({ "wrapped_url": "https://other.example/vast?id=1&cb={random}&on={pageurl}&t={topic_enc}" });
         let network = video_banner(&world, &campaign, BannerKind::VideoInline, network).await;
-        let own = json!({ "file_url": "https://cdn.example/ad.mp4", "click_url": "{landing}" });
+        let own = json!({ "file_url": "https://cdn.example/ad.mp4", "click_url": "https://shop.example/{section}" });
         let own = video_banner(&world, &campaign, BannerKind::VideoInline, own).await;
         // Nobody should see an ad that is not understood.
         let broken = json!({ "no_such_field": 1 });
@@ -209,7 +224,7 @@ fn overlays_and_ads_of_other_networks() {
 
         let server = world.serve().await;
         let client = browser();
-        let page = "&loc=https%3A%2F%2Fnews.example%2Fa&topic=a%26b&landing=https%3A%2F%2Fshop.example%2Fa";
+        let page = "&loc=https%3A%2F%2Fnews.example%2Fa&topic=a%26b&section=a";
         let vast = async |id: i64| {
             let response = server.get(&client, &format!("/d/vast?bannerid={id}{page}")).await;
             response.text().await.unwrap()

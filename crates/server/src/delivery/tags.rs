@@ -1,7 +1,7 @@
 //! The addresses that tags load ads from.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use axum::Json;
 use axum::extract::State;
@@ -26,6 +26,11 @@ use crate::app::App;
 const MAX_ZONES: usize = 100;
 pub const JAVASCRIPT: HeaderValue = HeaderValue::from_static("text/javascript; charset=utf-8");
 pub const SANDBOX: HeaderValue = HeaderValue::from_static(reoxide_core::render::SANDBOX);
+/// The admin's preview of a banner, whose links open a window of their own. Nothing in it may
+/// replace the admin around it.
+pub const PREVIEW_SANDBOX: HeaderValue = HeaderValue::from_static(
+    "sandbox allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox",
+);
 pub const HTML: HeaderValue = HeaderValue::from_static("text/html; charset=utf-8");
 
 /// Short id of this ad server, so that tags of several servers can share a page.
@@ -44,6 +49,11 @@ pub fn js_string(value: &str) -> String {
         .replace('\u{2028}', "\\u2028")
         .replace('\u{2029}', "\\u2029")
 }
+
+/// The scripts are minified once. Their placeholders are names and strings, which the minifier
+/// leaves as they are.
+static ASYNC_JS: LazyLock<String> = LazyLock::new(|| minify(include_str!("../../assets/async.js")));
+static PAGE_JS: LazyLock<String> = LazyLock::new(|| minify(include_str!("../../assets/page.js")));
 
 /// Falls back to the readable script if the minifier does not understand it.
 pub fn minify(script: &str) -> String {
@@ -65,10 +75,9 @@ pub fn no_store(content_type: HeaderValue) -> HeaderMap {
 
 /// The script behind asynchronous tags.
 pub async fn async_script(State(app): State<Arc<App>>) -> Response {
-    let script = include_str!("../../assets/async.js")
+    let script = ASYNC_JS
         .replace("__ID__", &tag_id(&app))
         .replace("__URL__", &format!("{}/d/async.json", app.options.delivery_url));
-    let script = minify(&script);
     let cache = HeaderValue::from_static("public, max-age=3600");
     ([(CONTENT_TYPE, JAVASCRIPT), (CACHE_CONTROL, cache)], script).into_response()
 }
@@ -138,6 +147,7 @@ pub async fn frame(State(app): State<Arc<App>>, mut visitor: Visitor) -> Respons
     let rewrite = visitor.param("rewrite") != "0";
     let resize = visitor.flag("resize");
     let mut server = Server::new(&app, &mut visitor);
+    server.own_page = true;
     let served = server.serve(&parts);
     let mut headers = no_store(HTML);
     server.finish(&mut headers).await;
@@ -210,7 +220,7 @@ pub async fn image(State(app): State<Arc<App>>, mut visitor: Visitor) -> Respons
     server.finish(&mut headers).await;
     remember_image(&app, &visitor, &served, Some(&name), &mut headers);
 
-    let address = served.ad.as_deref().and_then(|ad| image_address(&app, ad));
+    let address = image_address(&app, served.ad.as_deref());
     let address = address.or(served.fallback_image).and_then(|url| super::track::location(&url));
     let Some(address) = address else { return pixel(headers) };
     headers.remove(CONTENT_TYPE);
@@ -273,11 +283,11 @@ pub async fn page_script(State(app): State<Arc<App>>, visitor: Visitor) -> Respo
         .filter(|(name, _)| *name != "id")
         .map(|(name, value)| format!("[{},{}]", js_string(name), js_string(value)))
         .collect();
-    let script = include_str!("../../assets/page.js")
+    // What anybody can write into the address is added last, so nothing is replaced in it.
+    let script = PAGE_JS
         .replace("__ZONES__", &serde_json::to_string(&ids).expect("plain data"))
-        .replace("__URL__", &format!("{}/d", app.options.delivery_url));
-    // What anybody can write into the address stays out of the minifier.
-    let script = minify(&script).replace("__EXTRA__", &format!("[{}]", extra.join(",")));
+        .replace("__URL__", &format!("{}/d", app.options.delivery_url))
+        .replace("__EXTRA__", &format!("[{}]", extra.join(",")));
     let cache = HeaderValue::from_static("public, max-age=300");
     ([(CONTENT_TYPE, JAVASCRIPT), (CACHE_CONTROL, cache)], script).into_response()
 }
@@ -292,6 +302,23 @@ mod tests {
         let literal = js_string(hostile);
         assert!(!literal.contains(['<', '>', '\n', '\u{2028}']));
         assert_eq!(serde_json::from_str::<String>(&literal).unwrap(), hostile);
+    }
+
+    #[test]
+    fn scripts_minified_once_are_the_same_as_ever() {
+        let fill = |script: &str| {
+            script
+                .replace("__ID__", "a1b2")
+                .replace("__URL__", "https://ads.example/d")
+                .replace("__ZONES__", r#"{"5":5,"7":7}"#)
+        };
+        for (template, once) in [
+            (include_str!("../../assets/async.js"), &ASYNC_JS),
+            (include_str!("../../assets/page.js"), &PAGE_JS),
+        ] {
+            assert_eq!(fill(once), minify(&fill(template)));
+            assert!(once.len() < template.len(), "minified");
+        }
     }
 
     #[test]

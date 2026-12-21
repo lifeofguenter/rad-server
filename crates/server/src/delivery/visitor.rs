@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 
 use axum::extract::{ConnectInfo, FromRequestParts};
 use axum::http::header::{ACCEPT_LANGUAGE, ORIGIN, REFERER, USER_AGENT};
@@ -11,21 +11,16 @@ use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderName, HeaderValue};
 use chrono::{DateTime, Utc};
 use ipnet::IpNet;
-use regex::Regex;
 use reoxide_core::targeting::Facts;
 use url::form_urlencoded;
-use woothee::parser::Parser;
 
+use super::client::{self, Hints};
 use super::viewer::ViewerCookies;
 use crate::app::App;
 use crate::catalog::Snapshot;
 use crate::settings::Logging;
 
 const FORWARDED_FOR: HeaderName = HeaderName::from_static("x-forwarded-for");
-
-/// Revive's detector (Sinergi's `checkChromeOs`) gives Chrome OS the version of Chrome.
-static CHROME: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)Chrome/([\d.]*)").expect("valid"));
 
 pub struct Visitor {
     pub now: DateTime<Utc>,
@@ -106,16 +101,21 @@ impl Visitor {
 
     /// Facts for delivery rules. Collecting them takes a while, so only do it if there are rules.
     pub fn facts(&self, app: &App) -> Facts {
-        let (browser, os) = client(&self.user_agent);
+        let hints = Hints {
+            platform: self.param("uap"),
+            platform_version: self.param("uapv"),
+            brands: self.param("uafv"),
+        };
+        let client = client::detect(&self.user_agent, hints);
         Facts {
             now: self.now,
             ip: Some(self.ip),
             host: self.host.clone(),
             user_agent: self.user_agent.clone(),
-            browser: browser.0,
-            browser_version: browser.1,
-            os: os.0,
-            os_version: os.1,
+            browser: client.browser,
+            browser_version: client.browser_version,
+            os: client.os,
+            os_version: client.os_version,
             language: self.language.clone(),
             page_url: self.page_url.clone(),
             referrer: self.referrer.clone(),
@@ -199,29 +199,6 @@ fn matches_part(pattern: &str, part: &str) -> bool {
     ends.into_iter().any(|end| matches_part(pattern, &part[end..]))
 }
 
-type NameAndVersion = (String, String);
-
-/// Browser and operating system, named as in the admin's lists.
-fn client(user_agent: &str) -> (NameAndVersion, NameAndVersion) {
-    let Some(client) = Parser::new().parse(user_agent) else { return Default::default() };
-    let known = |value: &str| if value == "UNKNOWN" { String::new() } else { value.to_owned() };
-    let os = match client.os {
-        os if os.starts_with("Windows Phone") => "Windows Phone",
-        os if os.starts_with("Windows") => "Windows",
-        os if os.starts_with("BlackBerry") => "BlackBerry",
-        "Mac OSX" | "Mac OS Classic" => "macOS",
-        "iPhone" | "iPad" | "iPod" | "iOS" => "iOS",
-        "ChromeOS" => "Chrome OS",
-        os => os,
-    };
-    let os_version = match os {
-        "Chrome OS" => CHROME.captures(user_agent).map_or("", |found| found.extract::<1>().1[0]),
-        _ => client.os_version.trim_start_matches("NT "),
-    };
-    let name = if client.name == "SamsungBrowser" { "Samsung Internet" } else { client.name };
-    ((known(name), known(client.version)), (known(os), known(os_version)))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -292,69 +269,5 @@ mod tests {
 
     fn is_counted_agent(logging: &Logging, agent: &str) -> bool {
         counts(logging, ip("203.0.113.9"), "", agent)
-    }
-
-    #[test]
-    fn phones_and_other_systems_have_the_names_offered_in_rules() {
-        let names = |agent: &str| {
-            let (browser, os) = client(agent);
-            [browser.0, browser.1, os.0, os.1]
-        };
-        assert_eq!(
-            names(
-                "Mozilla/5.0 (compatible; MSIE 10.0; Windows Phone 8.0; Trident/6.0; IEMobile/10.0; ARM; Touch; NOKIA; Lumia 920)"
-            ),
-            ["Internet Explorer", "10.0", "Windows Phone", "8.0"]
-        );
-        assert_eq!(
-            names(
-                "Mozilla/5.0 (BlackBerry; U; BlackBerry 9900; en) AppleWebKit/534.11+ (KHTML, like Gecko) Version/7.1.0.346 Mobile Safari/534.11+"
-            ),
-            ["Safari", "7.1.0.346", "BlackBerry", ""]
-        );
-        assert_eq!(
-            names(
-                "Mozilla/5.0 (Linux; Android 13; SM-S918B) AppleWebKit/537.36 (KHTML, like Gecko) SamsungBrowser/23.0 Chrome/115.0.0.0 Mobile Safari/537.36"
-            ),
-            ["Samsung Internet", "23.0", "Android", "13"]
-        );
-        let chrome_os = names(
-            "Mozilla/5.0 (X11; CrOS x86_64 14541.0.0) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-        );
-        // As in Revive (Sinergi's `checkChromeOs`), the system has the version of Chrome.
-        assert_eq!(chrome_os, ["Chrome", "120.0.0.0", "Chrome OS", "120.0.0.0"]);
-        assert_eq!(names("Mozilla/5.0 (X11; CrOS x86_64 14541.0.0)")[2..], ["Chrome OS", ""]);
-        assert_eq!(names("Nothing at all"), ["", "", "", ""].map(str::to_owned));
-    }
-
-    #[test]
-    fn browsers_and_systems_have_the_names_offered_in_rules() {
-        let names = |agent: &str| {
-            let (browser, os) = client(agent);
-            (browser.0, browser.1, os.0, os.1)
-        };
-        let expected = |values: [&str; 4]| {
-            let [a, b, c, d] = values.map(str::to_owned);
-            (a, b, c, d)
-        };
-        assert_eq!(
-            names(
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-            ),
-            expected(["Chrome", "120.0.0.0", "Windows", "10.0"])
-        );
-        assert_eq!(
-            names(
-                "Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Mobile/15E148 Safari/604.1"
-            ),
-            expected(["Safari", "17.4", "iOS", "17.4"])
-        );
-        assert_eq!(
-            names(
-                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15"
-            ),
-            expected(["Safari", "17.0", "macOS", "10.15.7"])
-        );
-        assert_eq!(names(""), expected(["", "", "", ""]));
     }
 }

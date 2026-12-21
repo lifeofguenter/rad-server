@@ -3,6 +3,7 @@
 mod common;
 
 use chrono::{DateTime, Duration, NaiveDate, Timelike, Utc};
+use chrono_tz::Tz;
 use common::{Agency, Client, Server, World, browser, eventually, run};
 use reoxide_entity::enums::{
     AccountKind, AuditAction, CampaignStatus, ConversionAction, ConversionStatus, Permission,
@@ -13,7 +14,10 @@ use reoxide_entity::{
     setting, tracker, tracker_variable, video_stat, zone,
 };
 use rust_decimal::Decimal;
-use sea_orm::{ActiveModelTrait, ActiveValue::Set, EntityTrait, IntoActiveModel, QueryOrder};
+use sea_orm::sea_query::{Alias, Table};
+use sea_orm::{
+    ActiveModelTrait, ActiveValue::Set, ConnectionTrait, EntityTrait, IntoActiveModel, QueryOrder,
+};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -40,6 +44,14 @@ async fn office(world: &World) -> Office {
 
 fn at(time: &str) -> DateTime<Utc> {
     format!("{time}Z").parse().unwrap()
+}
+
+/// A timezone in which it is noon at this moment. Tests about today use it, so that no day begins
+/// while they run, whatever time it is.
+fn where_it_is_noon(now: DateTime<Utc>) -> Tz {
+    let ahead = 12 - i64::from(now.hour());
+    // Etc/GMT-2 is two hours ahead of UTC.
+    format!("Etc/GMT{:+}", -ahead).parse().unwrap()
 }
 
 async fn stat(world: &World, time: &str, ids: (i64, i64), counts: (i64, i64), revenue: i64) {
@@ -261,6 +273,34 @@ impl Shop {
         value.insert(&world.db).await.unwrap();
         id
     }
+}
+
+/// India is half an hour off the intervals: one that starts at 23:30 ends on the next day.
+#[test]
+fn conversions_are_on_the_day_of_their_interval_in_every_timezone() {
+    run(async |world: World| {
+        world.postpone_maintenance().await;
+        let office = office(&world).await;
+        let client = &office.client;
+        client.put("/preferences", json!({ "timezone": "Asia/Kolkata" })).await.ok();
+        let shop = shop(&world, &office).await;
+        let time = "2026-02-01T18:40:00";
+        let id = shop.convert(&world, &office, time, ConversionStatus::Pending, true).await;
+        let days = async || {
+            let path = "/statistics?by=day&from=2026-02-01&to=2026-02-02";
+            let answer = client.get(path).await.ok();
+            let rows = answer["rows"].as_array().unwrap().iter().map(|row| {
+                let number = |name: &str| row[name].as_f64().unwrap();
+                let key = row["key"].as_str().unwrap().to_owned();
+                (key, number("conversions"), number("pending_conversions"))
+            });
+            rows.filter(|(_, counted, pending)| counted + pending > 0.0).collect::<Vec<_>>()
+        };
+        assert_eq!(days().await, [("2026-02-01".to_owned(), 0.0, 1.0)]);
+        client.put("/conversions/status", json!([{ "id": id, "status": "approved" }])).await.ok();
+        assert_eq!(days().await, [("2026-02-01".to_owned(), 1.0, 0.0)], "it stays on its day");
+        office.server.stop(&world).await;
+    });
 }
 
 #[test]
@@ -518,23 +558,29 @@ fn the_first_page_shows_today_and_the_six_days_before() {
     run(async |world: World| {
         let office = office(&world).await;
         let ids = (office.banner.id, office.zone.id);
-        let now = Utc::now();
-        let today = now.date_naive();
-        let on = |days: i64, time: &str| format!("{}T{time}:00", today - Duration::days(days));
-        for (time, counts) in [
-            (on(0, "00:00"), (5, 1)),
-            (on(6, "12:00"), (10, 2)),
-            // A week ago, but later than it is now.
-            (on(7, "23:00"), (400, 40)),
-            (on(7, "00:00"), (20, 3)),
-            (on(13, "12:00"), (30, 4)),
-            (on(14, "23:00"), (1000, 100)),
-        ] {
-            stat(&world, &time, ids, counts, 0).await;
-        }
         let admin = world.account(AccountKind::Admin, "Administrator").await;
         world.user(admin, "root", &[]).await;
         let root = Client::login(&office.server, "root").await;
+        let now = Utc::now();
+        let timezone = where_it_is_noon(now);
+        root.put("/preferences", json!({ "timezone": timezone.name() })).await.ok();
+        let today = now.with_timezone(&timezone).date_naive();
+        let on = |days: i64, time: &str| {
+            let local = (today - Duration::days(days)).and_time(time.parse().unwrap());
+            let utc = local.and_local_timezone(timezone).unwrap().naive_utc();
+            utc.format("%Y-%m-%dT%H:%M:%S").to_string()
+        };
+        for (time, counts) in [
+            (on(0, "00:00:00"), (5, 1)),
+            (on(6, "12:00:00"), (10, 2)),
+            // A week ago, but later than it is now.
+            (on(7, "23:00:00"), (400, 40)),
+            (on(7, "00:00:00"), (20, 3)),
+            (on(13, "12:00:00"), (30, 4)),
+            (on(14, "23:00:00"), (1000, 100)),
+        ] {
+            stat(&world, &time, ids, counts, 0).await;
+        }
         for client in [&office.client, &root] {
             let shown = client.get("/dashboard").await.ok();
             let days = shown["days"].as_array().unwrap();
@@ -545,9 +591,10 @@ fn the_first_page_shows_today_and_the_six_days_before() {
             };
             assert_eq!((&days[0], &days[6]), (&day(6, 10, 2), &day(0, 5, 1)));
             // Half a day is not compared with a whole one.
-            let is_last_hour = i64::from(now.hour() == 23);
-            assert_eq!(shown["previous_impressions"], 50 + 400 * is_last_hour);
-            assert_eq!(shown["previous_clicks"], 7 + 40 * is_last_hour);
+            assert_eq!(
+                (&shown["previous_impressions"], &shown["previous_clicks"]),
+                (&json!(50), &json!(7))
+            );
         }
         office.server.stop(&world).await;
     });
@@ -856,8 +903,14 @@ fn the_delivery_report_shows_how_campaigns_keep_up() {
         let office = office(&world).await;
         let anna = &office.client;
         let now = Utc::now();
-        let today = now.date_naive();
-        let midnight = |days: i64| (today - Duration::days(days)).and_hms_opt(0, 0, 0).unwrap();
+        // The first hour of today is over there, so today can be compared with yesterday.
+        let timezone = where_it_is_noon(now);
+        anna.put("/preferences", json!({ "timezone": timezone.name() })).await.ok();
+        let today = now.with_timezone(&timezone).date_naive();
+        let midnight = |days: i64| {
+            let midnight = (today - Duration::days(days)).and_hms_opt(0, 0, 0).unwrap();
+            midnight.and_local_timezone(timezone).unwrap().with_timezone(&Utc)
+        };
         let add = async |advertiser_id: i64, name: &str, priority: i16, target: Option<i64>| {
             let row = campaign::ActiveModel {
                 advertiser_id: Set(advertiser_id),
@@ -871,8 +924,8 @@ fn the_delivery_report_shows_how_campaigns_keep_up() {
         };
         let own = office.agency.advertiser.id;
         let mut behind = add(own, "Behind", 5, Some(1000)).await.into_active_model();
-        behind.starts_at = Set(Some(midnight(5).and_utc()));
-        behind.ends_at = Set(Some(midnight(-4).and_utc() + Duration::seconds(86_399)));
+        behind.starts_at = Set(Some(midnight(5)));
+        behind.ends_at = Set(Some(midnight(-4) + Duration::seconds(86_399)));
         let behind = behind.update(&world.db).await.unwrap();
         let mut stopped = add(own, "Override", -1, None).await.into_active_model();
         stopped.status = Set(CampaignStatus::Paused);
@@ -881,8 +934,8 @@ fn the_delivery_report_shows_how_campaigns_keep_up() {
         // Without a booking there is nothing to keep up with.
         for (name, priority) in [("Unbooked", 2), ("Dated remnant", 0)] {
             let mut dated = add(own, name, priority, None).await.into_active_model();
-            dated.starts_at = Set(Some(midnight(1).and_utc()));
-            dated.ends_at = Set(Some(midnight(-1).and_utc() + Duration::seconds(86_399)));
+            dated.starts_at = Set(Some(midnight(1)));
+            dated.ends_at = Set(Some(midnight(-1) + Duration::seconds(86_399)));
             dated.update(&world.db).await.unwrap();
         }
         let other = advertiser::ActiveModel {
@@ -930,7 +983,7 @@ fn the_delivery_report_shows_how_campaigns_keep_up() {
         // Until last night it delivered half of what was booked in half of its days, and it goes
         // on with 50 a day, as today has as many as yesterday had at this time.
         let (start, end) = (serial(first), serial(today + Duration::days(4)));
-        let mut expected = texts(&[
+        let expected = texts(&[
             "Behind",
             "Run of site",
             "Running",
@@ -943,10 +996,6 @@ fn the_delivery_report_shows_how_campaigns_keep_up() {
             "0",
             "-0.25",
         ]);
-        if now.hour() == 0 {
-            // Yesterday had nothing yet at this time, so today cannot be compared.
-            expected.pop();
-        }
         assert_eq!(table[1], expected);
         assert_eq!(table[2], ["Campaign", "Run of site", "Running", "Remnant", "", "", "-", "0"]);
         let (yesterday, tomorrow) =
@@ -1634,6 +1683,33 @@ fn preferences_show_the_timezone_of_the_browser_until_one_is_chosen() {
 }
 
 #[test]
+fn settings_are_kept_when_they_cannot_be_used_at_once() {
+    run(async |world: World| {
+        let admin = world.account(AccountKind::Admin, "Administrator").await;
+        world.user(admin, "root", &[]).await;
+        let server = world.serve().await;
+        let root = Client::login(&server, "root").await;
+        // The database fails after they are saved: here for what delivery reads besides them.
+        let rename = async |from: &str, to: &str| {
+            let rename = Table::rename().table(Alias::new(from), Alias::new(to)).to_owned();
+            world.db.execute(&rename).await.unwrap();
+        };
+        rename("banner_zones", "away").await;
+        let change = json!({ "interface": { "application_name": "Adverts" } });
+        let saved = root.put("/settings", change).await.ok();
+        rename("away", "banner_zones").await;
+        assert_eq!(saved["settings"]["interface"]["application_name"], "Adverts");
+        assert!(common::LOG.lock().contains("new settings are used with the next change"));
+        let shown = eventually(async || {
+            let shown = root.get("/session").await.ok();
+            (shown["features"]["name"] == "Adverts").then_some(shown)
+        });
+        shown.await;
+        server.stop(&world).await;
+    });
+}
+
+#[test]
 fn settings_are_changed_by_group() {
     run(async |world: World| {
         let office = office(&world).await;
@@ -1647,6 +1723,22 @@ fn settings_are_changed_by_group() {
         root.put("/settings", json!({ "priority": { "interval_minutes": 30 } })).await.ok();
         let shown = root.get("/settings").await.ok();
         assert_eq!(shown["settings"]["priority"]["interval_minutes"], 30);
+
+        // Statistics, forecasts and prices go by the length that their rows were counted in.
+        let row = ad_stat::ActiveModel {
+            interval_start: Set("2026-12-16T09:30:00Z".parse().unwrap()),
+            campaign_id: Set(1),
+            banner_id: Set(1),
+            zone_id: Set(1),
+            impressions: Set(1),
+            ..Default::default()
+        };
+        ad_stat::Entity::insert(row).exec_without_returning(&world.db).await.unwrap();
+        let change = json!({ "priority": { "interval_minutes": 15, "ratio_days": 2 } });
+        let problem = root.put("/settings", change).await.fails(422);
+        assert_eq!(problem["fields"]["interval_minutes"], "Fixed once something is counted");
+        let same = json!({ "priority": { "interval_minutes": 30, "ratio_days": 2 } });
+        root.put("/settings", same).await.ok();
         office.server.stop(&world).await;
     });
 }

@@ -721,7 +721,7 @@ export function CampaignTrackersPage() {
               <ApiForm
                 key={campaign.id}
                 values={{ ...windows, links: trackers.filter(({ linked }) => linked).map(({ id, status }) => ({ id, status })) }}
-                save={(form) => api.put(path ?? "", form)}
+                save={(form) => api.put(`/campaigns/${campaign.id}/trackers`, form)}
               >
                 <Card title="Conversion windows">
                   <DurationRow name="view_window" label="Count views as a conversion within" />

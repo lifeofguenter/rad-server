@@ -25,6 +25,7 @@ import { useSession } from "@/lib/session";
 import {
   average,
   BELOW,
+  daysOf,
   inside,
   isActive,
   isOpen,
@@ -444,7 +445,7 @@ function HistoryTable({ filter = {}, met = [], state }: HistoryProps) {
           if (by === "weekday") return undefined;
           const days = { period: "specific", ...filter, from: data.from, to: data.to };
           if (by === "hour") return { ...days, hour: key };
-          const { from, to } = inside(by, key) ?? { from: key, to: key };
+          const { from, to } = daysOf(by, key);
           return { ...days, from: from < data.from ? data.from : from, to: to > data.to ? data.to : to };
         };
         return (

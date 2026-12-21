@@ -1,6 +1,7 @@
 //! Picks an ad for a tag and turns it into HTML.
 
-use std::cell::LazyCell;
+use std::cell::OnceCell;
+use std::ops::Deref;
 use std::sync::Arc;
 
 use axum::http::HeaderMap;
@@ -10,6 +11,7 @@ use reoxide_core::page::{Block, Page};
 use reoxide_core::render::{Endpoints, Placement, Rendered, Renderer};
 use reoxide_core::request::{self, Part};
 use reoxide_core::signing::is_web_address;
+use reoxide_core::targeting::Facts;
 
 use super::viewer::{Change, CookieWriter};
 use super::visitor::Visitor;
@@ -52,7 +54,27 @@ pub struct Server<'a> {
     pub page: Page,
     pub block: Block,
     pub wanted: Wanted,
+    /// Whether the ad is shown in a page of the ad server, a frame or a window, rather than in the
+    /// page that asked. Then that decides whether it has to load securely, as in Revive's
+    /// `_adSelectCheckCriteria`, which goes by the request to the ad server.
+    pub own_page: bool,
     events: Vec<Key>,
+    /// The same for every tag of the page, so they are collected once, and only if a rule asks.
+    facts: OnceCell<Facts>,
+}
+
+struct LazyFacts<'a> {
+    facts: &'a OnceCell<Facts>,
+    visitor: &'a Visitor,
+    app: &'a App,
+}
+
+impl Deref for LazyFacts<'_> {
+    type Target = Facts;
+
+    fn deref(&self) -> &Facts {
+        self.facts.get_or_init(|| self.visitor.facts(self.app))
+    }
 }
 
 /// Base addresses, owned so that they can be borrowed by a renderer.
@@ -77,13 +99,14 @@ impl<'a> Server<'a> {
     pub fn new(app: &'a App, visitor: &'a mut Visitor) -> Self {
         let page = Page::decode(visitor.param("context"));
         let block = Block { ad: visitor.flag("block"), campaign: visitor.flag("blockcampaign") };
-        Self { app, visitor, page, block, wanted: Wanted::Page, events: Vec::new() }
+        let (wanted, events, facts) = (Wanted::Page, Vec::new(), OnceCell::new());
+        Self { app, visitor, page, block, wanted, own_page: false, events, facts }
     }
 
     pub fn serve(&mut self, parts: &[Part]) -> Served {
         let visitor = &*self.visitor;
         let snapshot = visitor.snapshot.clone();
-        let facts = LazyCell::new(|| visitor.facts(self.app));
+        let facts = LazyFacts { facts: &self.facts, visitor, app: self.app };
         let state = &visitor.cookies.state;
         let is_direct = !parts.iter().any(|part| matches!(part, Part::Zone(_)));
         let visit = Visit {
@@ -93,7 +116,8 @@ impl<'a> Server<'a> {
             seen_campaigns: &state.campaigns,
             seen_zones: &state.zones,
             facts: &facts,
-            secure: self.app.options.is_secure() && !visitor.page_url.starts_with("http:"),
+            secure: self.app.options.is_secure()
+                && (self.own_page || !visitor.page_url.starts_with("http:")),
             wanted: self.wanted,
             campaign_id: if is_direct { visitor.id("campaignid") } else { None },
         };
@@ -153,7 +177,6 @@ impl<'a> Server<'a> {
                 }
             }
         };
-        drop(facts);
         self.note(&served, parts);
         served
     }
@@ -292,10 +315,11 @@ pub fn requested(visitor: &Visitor) -> Vec<Part> {
         .unwrap_or_default()
 }
 
-/// Address of the image itself, for tags that can only show one.
-pub fn image_address(app: &App, ad: &Ad) -> Option<String> {
-    match &ad.creative {
-        Creative::Image(source) => Some(Addresses::of(app).renderer(app).image_url(source)),
+/// Address of the image of the ad that was served, for tags that can only show one. They want
+/// nothing but images (`Wanted::Image`), so the ad has one if there is an ad.
+pub fn image_address(app: &App, ad: Option<&Ad>) -> Option<String> {
+    match ad.map(|ad| &ad.creative) {
+        Some(Creative::Image(source)) => Some(Addresses::of(app).renderer(app).image_url(source)),
         _ => None,
     }
 }

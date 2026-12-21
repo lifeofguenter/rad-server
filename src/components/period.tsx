@@ -121,8 +121,14 @@ type PickerProps = Pick<ReturnType<typeof usePeriod>, "preset" | "period" | "cha
 export function PeriodPicker({ preset, period, change, all = PRESETS.all }: PickerProps) {
   const [open, setOpen] = useState(false);
   const choose = (period: Preset) => change({ period, from: null, to: null });
-  const specify = (changes: Period) => {
-    const { from = null, to = null } = { ...period, ...changes };
+  const specify = (end: keyof Period, day: string | null) => {
+    let from = end === "from" ? day : (period.from ?? null);
+    let to = end === "to" ? day : (period.to ?? null);
+    // The other end follows, as the server would answer for other days than the ones shown.
+    if (from && to && to < from) {
+      if (end === "from") to = from;
+      else from = to;
+    }
     change({ period: "specific", from, to });
   };
   const titleOf = (preset: Preset) => (preset === "all" ? all : PRESETS[preset]);
@@ -164,7 +170,7 @@ export function PeriodPicker({ preset, period, change, all = PRESETS.all }: Pick
               <DateInput
                 aria-label={end === "from" ? "From" : "To"}
                 value={period[end] ?? null}
-                onChange={(day) => specify({ [end]: day ?? undefined })}
+                onChange={(day) => specify(end, day)}
               />
             </Filter>
           ))}

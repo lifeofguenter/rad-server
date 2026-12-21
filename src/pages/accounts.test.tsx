@@ -284,7 +284,7 @@ describe("users of an account", () => {
     await user.type(within(dialog).getByRole("textbox", { name: "Username" }), "ad");
     await user.click(await within(dialog).findByRole("button", { name: "adele" }));
     expect(within(dialog).getByRole("textbox", { name: "Username" })).toHaveValue("adele");
-    expect(within(dialog).queryByRole("textbox", { name: "Email" })).not.toBeInTheDocument();
+    await waitFor(() => expect(within(dialog).queryByRole("textbox", { name: "Email" })).not.toBeInTheDocument());
     await user.click(within(dialog).getByRole("checkbox", { name: "Add zones" }));
     await user.click(within(dialog).getByRole("button", { name: "Add user" }));
     expect(await screen.findByRole("textbox", { name: "Link" })).toHaveValue("https://ads.example/password/y");

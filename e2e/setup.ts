@@ -124,7 +124,7 @@ export async function startServer(env: NodeJS.ProcessEnv, name: string) {
     await once(server, "exit");
   };
   try {
-    await waitFor(`${env.ADMIN_URL}/health`, isRunning);
+    await waitFor(`${env.ADMIN_URL}/healthz`, isRunning);
   } catch (error) {
     await stop();
     throw error;

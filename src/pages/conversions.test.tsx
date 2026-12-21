@@ -69,7 +69,9 @@ describe("conversions", () => {
     expect(screen.getByRole("columnheader", { name: "Date" })).toHaveAttribute("aria-sort", "descending");
     await user.click(date);
     await waitFor(() => expect(router.state.location.search).toBe("?period=all&oldest=1"));
-    expect(screen.getByRole("columnheader", { name: "Date" })).toHaveAttribute("aria-sort", "ascending");
+    // The table comes back with the answer for the new order.
+    const header = () => screen.getByRole("columnheader", { name: "Date" });
+    await waitFor(() => expect(header()).toHaveAttribute("aria-sort", "ascending"));
     await user.click(screen.getByRole("button", { name: "Date" }));
     await waitFor(() => expect(router.state.location.search).toBe("?period=all"));
     await user.click(screen.getByRole("button", { name: "Next" }));

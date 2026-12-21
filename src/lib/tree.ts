@@ -89,14 +89,16 @@ export function average(total: Figures, rows: number): Figures {
 
 export type TimeUnit = Extract<Breakdown, "hour" | "day" | "week" | "month" | "weekday">;
 
-/** The days a row stands for and what they are split into, if it can be looked into. */
-export function inside(by: TimeUnit, key: string): { by: TimeUnit; from: string; to: string } | null {
+/** The days a day, week or month stands for, and what they are split into. */
+export function daysOf(by: "day" | "week" | "month", key: string): { by: TimeUnit; from: string; to: string } {
   if (by === "day") return { by: "hour", from: key, to: key };
   if (by === "week") return { by: "day", from: key, to: addDays(key, 6) };
-  if (by === "month") {
-    const [year, month] = key.split("-").map(Number) as [number, number];
-    const last = new Date(Date.UTC(year, month, 0)).toISOString().slice(0, 10);
-    return { by: "day", from: `${key}-01`, to: last };
-  }
-  return null;
+  const [year, month] = key.split("-").map(Number) as [number, number];
+  const last = new Date(Date.UTC(year, month, 0)).toISOString().slice(0, 10);
+  return { by: "day", from: `${key}-01`, to: last };
+}
+
+/** The days a row stands for and what they are split into, if it can be looked into. */
+export function inside(by: TimeUnit, key: string): { by: TimeUnit; from: string; to: string } | null {
+  return by === "hour" || by === "weekday" ? null : daysOf(by, key);
 }

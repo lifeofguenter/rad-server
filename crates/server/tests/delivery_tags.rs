@@ -2,6 +2,8 @@
 
 mod common;
 
+use std::collections::BTreeMap;
+
 use common::{Server, World, browser, eventually, run};
 use reoxide_entity::enums::*;
 use reoxide_entity::{ad_stat, banner, campaign, rule_set, zone};
@@ -27,15 +29,17 @@ async fn text(server: &Server, client: &Client, path: &str) -> String {
     server.get(client, path).await.text().await.unwrap()
 }
 
-/// Banner, zone, requests, impressions and clicks.
+/// Banner, zone, requests, impressions and clicks, whichever operation interval they fell into: one
+/// can end between two requests of a test.
 async fn stats(world: &World) -> Vec<(i64, i64, i64, i64, i64)> {
-    let rows = ad_stat::Entity::find().all(&world.db).await.unwrap();
-    let mut rows: Vec<_> = rows
-        .iter()
-        .map(|r| (r.banner_id, r.zone_id, r.requests, r.impressions, r.clicks))
-        .collect();
-    rows.sort_unstable();
-    rows
+    let mut totals = BTreeMap::<_, (i64, i64, i64)>::new();
+    for row in ad_stat::Entity::find().all(&world.db).await.unwrap() {
+        let total = totals.entry((row.banner_id, row.zone_id)).or_default();
+        *total = (total.0 + row.requests, total.1 + row.impressions, total.2 + row.clicks);
+    }
+    let rows = totals.into_iter();
+    rows.map(|((banner, zone), (requests, views, clicks))| (banner, zone, requests, views, clicks))
+        .collect()
 }
 
 async fn settings(world: &World, change: impl FnOnce(&mut Settings)) {
@@ -192,6 +196,12 @@ fn secure_pages_only_get_ads_that_load_securely() {
             let shown = ads(&server, &browser(), &format!("zones={}&loc={page}", zone.id)).await;
             assert_eq!(shown["reoxide-0-0"]["width"], width, "{page}");
         }
+        // Frames and popup windows are pages of the ad server, also on a page that is not secure.
+        let page = "loc=http%3A%2F%2Fnews.example%2F";
+        let frame = text(&server, &browser(), &format!("/d/frame?zoneid={}&{page}", zone.id)).await;
+        assert!(!frame.contains("cdn.example"), "{frame}");
+        let popup = format!("/d/popup.js?zoneid={}&{page}", zone.id);
+        assert_eq!(text(&server, &browser(), &popup).await, "", "no window");
         server.stop(&world).await;
     });
 }
@@ -371,6 +381,29 @@ fn ads_whose_rules_or_priority_cannot_be_used_are_not_delivered() {
         }
         let shown = ads(&server, &client, &format!("zones={}", zone.id)).await;
         assert_eq!(shown["reoxide-0-0"]["width"], 0);
+        server.stop(&world).await;
+    });
+}
+
+#[test]
+fn rules_on_systems_go_by_what_a_chromium_browser_reports_to_the_async_tag() {
+    run(async |world| {
+        let Scene { banner, zone, .. } = scene(&world).await;
+        let eleven = json!([{ "logical": "and", "type": "os", "name": "Windows", "op": "equal", "version": "11" }]);
+        change_banner(&world, &banner, |row| row.rules = Set(rules(eleven))).await;
+        let server = world.serve().await;
+        // Chrome on Windows 11 says Windows NT 10.0, as it does on Windows 10.
+        let agent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like \
+                     Gecko) Chrome/131.0.0.0 Safari/537.36";
+        let client = Client::builder().user_agent(agent).build().unwrap();
+        let width = async |hints: &str| {
+            let shown = ads(&server, &client, &format!("zones={}&{hints}", zone.id)).await;
+            shown["reoxide-0-0"]["width"].clone()
+        };
+        assert_eq!(width("").await, 0, "without hints it is Windows 10");
+        assert_eq!(width("uap=Windows&uapv=10.0.0").await, 0, "Windows 10");
+        assert_eq!(width("uap=Windows&uapv=15.0.0").await, 468, "Windows 11");
+        assert_eq!(width("uap=macOS&uapv=15.0.0").await, 0, "hints of another system");
         server.stop(&world).await;
     });
 }

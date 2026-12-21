@@ -8,11 +8,11 @@ use chrono::{DateTime, Utc};
 use redis::AsyncCommands;
 use reoxide_entity::enums::MaintenanceKind;
 use reoxide_entity::maintenance_run;
-use sea_orm::sea_query::{Func, Query, UnionType};
+use sea_orm::sea_query::{Expr, Func, Query, UnionType};
 use sea_orm::{
-    ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseConnection, DbErr,
-    EntityTrait, IntoActiveModel, ModelTrait, QueryFilter, QueryOrder, QuerySelect, QueryTrait,
-    TransactionTrait,
+    ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseConnection,
+    DatabaseTransaction, DbErr, EntityTrait, IntoActiveModel, ModelTrait, QueryFilter, QueryOrder,
+    QuerySelect, QueryTrait, TransactionTrait,
 };
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
@@ -39,6 +39,9 @@ const PATIENCE: Duration = Duration::from_secs(10);
 const VALUES_ARRIVE_WITHIN: chrono::Duration = chrono::Duration::minutes(1);
 /// Any number, as long as nothing else in this database locks it.
 const LOCK: i64 = 7_265_110;
+/// How often the transaction of a lock is used while it is held. Postgres may end one that is
+/// idle for a while (`idle_in_transaction_session_timeout`), and the lock with it.
+const KEEP_BUSY: Duration = Duration::from_secs(1);
 
 /// Runs whenever a new operation interval has begun. Only one of several servers does the work.
 pub async fn schedule(app: Arc<App>, stop: CancellationToken) {
@@ -95,17 +98,25 @@ pub async fn schedule(app: Arc<App>, stop: CancellationToken) {
 /// Returns what there is to tell people if it was due.
 pub async fn run_if_due(app: &App, now: DateTime<Utc>) -> anyhow::Result<Option<News>> {
     let start = Settings::load(&app.db).await?.priority.interval().bounds(now).start;
-    if last_run(&app.db).await?.is_some_and(|updated_to| updated_to >= start) {
-        return Ok(None);
-    }
-    // Held until the transaction ends, even if this process dies.
+    // Held until the transaction ends, even if this process dies. Whether the run is done is only
+    // known while it is held, as another server may just be finishing it.
     let lock = app.db.begin().await?;
-    if !try_lock(&lock).await? || last_run(&app.db).await?.is_some_and(|to| to >= start) {
+    let is_done = async || anyhow::Ok(last_run(&app.db).await?.is_some_and(|to| to >= start));
+    if !try_lock(&lock, LOCK).await? || is_done().await? {
+        // Ended at once: a transaction that is only dropped keeps the lock until the pool takes
+        // its connection back, and new priorities are set with the same lock right after this.
+        lock.rollback().await?;
         return Ok(None);
     }
-    app.store_counts().await?;
-    let news = work(&app.db, now).await?;
-    lock.commit().await?;
+    let news = holding(&lock, async {
+        app.store_counts().await?;
+        work(&app.db, now).await
+    })
+    .await?;
+    // The run is recorded as done, so the next one would not tell about it.
+    if let Err(error) = lock.commit().await {
+        tracing::warn!(%error, "the maintenance lock ended before the run");
+    }
     Ok(Some(news))
 }
 
@@ -116,16 +127,16 @@ pub async fn priorities_if_requested(app: &App, now: DateTime<Utc>) -> anyhow::R
         return Ok(false);
     }
     let lock = app.db.begin().await?;
-    if !try_lock(&lock).await? {
+    if !try_lock(&lock, LOCK).await? {
         return Ok(false);
     }
     // Before the work, so that a change in the meantime asks for another run.
     redis.del::<_, ()>(PRIORITIES_REQUESTED).await?;
-    let work = async {
+    let work = holding(&lock, async {
         app.store_counts().await?;
         let settings = Settings::load(&app.db).await?;
         anyhow::Ok(priorities::update(&app.db, &settings, now).await?)
-    };
+    });
     if let Err(error) = work.await {
         app.request_priorities().await;
         return Err(error);
@@ -134,11 +145,36 @@ pub async fn priorities_if_requested(app: &App, now: DateTime<Utc>) -> anyhow::R
     Ok(true)
 }
 
-async fn try_lock(db: &impl ConnectionTrait) -> Result<bool, DbErr> {
-    let lock = Func::cust("pg_try_advisory_xact_lock").arg(LOCK);
+/// Takes a lock that is held until the transaction ends, unless another server holds it.
+pub(crate) async fn try_lock(db: &impl ConnectionTrait, key: i64) -> Result<bool, DbErr> {
+    let lock = Func::cust("pg_try_advisory_xact_lock").arg(key);
     let query = Query::select().expr_as(lock, "locked").to_owned();
     let row = db.query_one(&query).await?;
     row.map_or(Ok(false), |row| row.try_get("", "locked"))
+}
+
+/// Does the work of a lock, and keeps its transaction busy meanwhile.
+pub(crate) async fn holding<T>(lock: &DatabaseTransaction, work: impl Future<Output = T>) -> T {
+    let mut work = std::pin::pin!(work);
+    tokio::select! {
+        done = &mut work => return done,
+        error = keep_busy(lock) => {
+            // Another server may now start the same work, which each step has to cope with.
+            tracing::warn!(%error, "a lock ended before its work was done");
+        }
+    }
+    work.await
+}
+
+/// Uses a transaction now and then, until that fails.
+async fn keep_busy(lock: &DatabaseTransaction) -> DbErr {
+    let query = Query::select().expr(Expr::val(1)).to_owned();
+    loop {
+        tokio::time::sleep(KEEP_BUSY).await;
+        if let Err(error) = lock.query_one(&query).await {
+            return error;
+        }
+    }
 }
 
 async fn last_complete(db: &impl ConnectionTrait) -> Result<Option<maintenance_run::Model>, DbErr> {

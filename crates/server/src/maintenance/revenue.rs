@@ -2,7 +2,10 @@
 //!
 //! Revenue is always calculated from all counts of a row, never added to, so a repeated run
 //! cannot change the result. Counts that arrive later clear `priced` and the row is done again, at
-//! the price it had before: a new price is for what comes after it.
+//! the price it had before: a new price is for the intervals that are not completed yet.
+//!
+//! The drainer stores counts while this runs, and each statement sees what it has committed by
+//! then. A row that came after the rates were set has none, so it is left for the next run.
 
 use chrono::{DateTime, Datelike, Days, Months, Utc};
 use chrono_tz::Tz;
@@ -126,6 +129,7 @@ async fn price_events(db: &impl ConnectionTrait, open: Condition) -> Result<(), 
         .col_expr(Revenue, revenue.into())
         .col_expr(Priced, Expr::value(true))
         .filter(open)
+        .filter(Rate.is_not_null())
         .filter(is_counted)
         .exec(db)
         .await?;
@@ -143,9 +147,11 @@ async fn price_tenancy(
 ) -> Result<(), DbErr> {
     let open = open.add(ad_stat::Column::RateType.eq(RevenueType::Tenancy));
     for start in intervals(db, open).await? {
+        // Only the rows that are locked share the amount, and get their share.
         let in_interval = Condition::all()
             .add(ad_stat::Column::IntervalStart.eq(start))
-            .add(ad_stat::Column::CampaignId.eq(campaign_id));
+            .add(ad_stat::Column::CampaignId.eq(campaign_id))
+            .add(ad_stat::Column::Rate.is_not_null());
         let rows = ad_stat::Entity::find().filter(in_interval.clone()).lock_exclusive();
         let rows = rows.all(db).await?;
         let monthly = rows.iter().find_map(|row| row.rate).unwrap_or_default();

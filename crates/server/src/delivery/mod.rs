@@ -8,6 +8,7 @@ use axum::routing::get;
 
 use crate::app::App;
 
+pub mod client;
 pub mod geo;
 pub mod hosts;
 pub mod overlays;

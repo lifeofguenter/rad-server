@@ -7,12 +7,17 @@ use std::time::Duration;
 use anyhow::ensure;
 use clap::Args;
 use futures_util::{StreamExt, TryStreamExt, stream};
-use object_store::aws::{AmazonS3, AmazonS3Builder};
+use object_store::aws::{AmazonS3, AmazonS3Builder, AmazonS3ConfigKey};
 use object_store::path::Path;
-use object_store::{Attribute, Attributes, ObjectStore, ObjectStoreExt, PutOptions, RetryConfig};
+use object_store::{
+    Attribute, Attributes, ClientConfigKey, ObjectStore, ObjectStoreExt, PutOptions, RetryConfig,
+};
 
 /// Paths contain a hash of the content, so what is behind one never changes.
 const FOREVER: &str = "public, max-age=31536000, immutable";
+/// How long the transfer of a whole file may take, such as an upload of 100 MB or the GeoIP
+/// database. Other requests have half a minute, the default.
+const LONGEST_TRANSFER: &str = "10 minutes";
 
 /// Regions, roles and everything else come from the usual `AWS_*` variables.
 #[derive(Debug, Clone, Args)]
@@ -34,7 +39,12 @@ pub struct StorageOptions {
 }
 
 #[derive(Debug)]
-pub struct Storage(AmazonS3);
+pub struct Storage {
+    /// For files.
+    transfers: AmazonS3,
+    /// For everything else.
+    requests: AmazonS3,
+}
 
 impl Storage {
     /// Does not connect yet, as ads are served without it.
@@ -57,7 +67,9 @@ impl Storage {
         if let Some(secret) = &options.s3_secret_access_key {
             builder = builder.with_secret_access_key(secret);
         }
-        Ok(Self(builder.build()?))
+        let timeout = AmazonS3ConfigKey::Client(ClientConfigKey::Timeout);
+        let transfers = builder.clone().with_config(timeout, LONGEST_TRANSFER).build()?;
+        Ok(Self { transfers, requests: builder.build()? })
     }
 
     pub async fn put(
@@ -72,12 +84,12 @@ impl Storage {
         ]);
         let options = PutOptions { attributes, ..Default::default() };
         // Unlike `Path::from`, this keeps the name as it is in the archive.
-        self.0.put_opts(&Path::parse(path)?, content.into(), options).await?;
+        self.transfers.put_opts(&Path::parse(path)?, content.into(), options).await?;
         Ok(())
     }
 
     pub async fn get(&self, path: &str) -> anyhow::Result<Vec<u8>> {
-        Ok(self.0.get(&Path::parse(path)?).await?.bytes().await?.into())
+        Ok(self.transfers.get(&Path::parse(path)?).await?.bytes().await?.into())
     }
 
     /// Does everything once that this server needs to be allowed to do.
@@ -91,9 +103,43 @@ impl Storage {
     pub async fn delete(&self, path: &str) -> anyhow::Result<()> {
         let path = Path::parse(path)?;
         ensure!(!path.is_root(), "this would delete the whole bucket");
-        let inside = self.0.list(Some(&path)).map_ok(|file| file.location);
+        let inside = self.requests.list(Some(&path)).map_ok(|file| file.location);
         let all = stream::once(ready(Ok(path))).chain(inside).boxed();
-        self.0.delete_stream(all).try_for_each(|_| ready(Ok(()))).await?;
+        self.requests.delete_stream(all).try_for_each(|_| ready(Ok(()))).await?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::body::{Body, Bytes};
+    use axum::http::header::{CONTENT_LENGTH, LAST_MODIFIED};
+
+    use super::*;
+
+    /// A file that takes longer to arrive than other requests may take, as the GeoIP database or an
+    /// upload of 100 MB do on a slow link.
+    #[tokio::test]
+    async fn files_may_take_longer_than_other_requests() {
+        let slowly = async || {
+            let parts = stream::iter([Duration::ZERO, Duration::from_secs(31)]);
+            let parts = parts.then(async |pause| {
+                tokio::time::sleep(pause).await;
+                Ok::<_, std::io::Error>(Bytes::from_static(b"part"))
+            });
+            let headers = [(CONTENT_LENGTH, "8"), (LAST_MODIFIED, "Mon, 21 Dec 2026 10:00:00 GMT")];
+            (headers, Body::from_stream(parts))
+        };
+        let router = axum::Router::new().route("/files/geoip", axum::routing::get(slowly));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(axum::serve(listener, router).into_future());
+        let storage = Storage::new(&StorageOptions {
+            s3_bucket: "files".into(),
+            s3_endpoint: Some(endpoint),
+            s3_access_key_id: Some("id".into()),
+            s3_secret_access_key: Some("secret".into()),
+        });
+        assert_eq!(storage.unwrap().get("geoip").await.unwrap(), b"partpart");
     }
 }

@@ -89,7 +89,7 @@ pub async fn totals(
 }
 
 /// The targets a campaign has reached.
-pub fn reached(campaign: &campaign::Model, totals: Totals) -> Vec<StopReason> {
+fn reached(campaign: &campaign::Model, totals: Totals) -> Vec<StopReason> {
     [
         (campaign.target_impressions, totals.impressions, StopReason::Impressions),
         (campaign.target_clicks, totals.clicks, StopReason::Clicks),
@@ -99,6 +99,19 @@ pub fn reached(campaign: &campaign::Model, totals: Totals) -> Vec<StopReason> {
     .filter(|(target, total, _)| target.is_some_and(|target| target > 0 && *total >= target))
     .map(|(_, _, reason)| reason)
     .collect()
+}
+
+/// Why a campaign stops: the targets it has reached, and its end.
+pub fn stop_reasons(
+    campaign: &campaign::Model,
+    totals: Totals,
+    now: DateTime<Utc>,
+) -> Vec<StopReason> {
+    let mut reasons = reached(campaign, totals);
+    if campaign.ends_at.is_some_and(|end| now > end) {
+        reasons.push(StopReason::Date);
+    }
+    reasons
 }
 
 pub async fn update(db: &DatabaseConnection, now: DateTime<Utc>) -> Result<(), DbErr> {
@@ -129,15 +142,14 @@ pub async fn update(db: &DatabaseConnection, now: DateTime<Utc>) -> Result<(), D
     let totals = totals(db, &ids, Condition::all()).await?;
 
     for campaign in campaigns {
-        let mut reasons = reached(&campaign, totals.get(&campaign.id).copied().unwrap_or_default());
+        let delivered = totals.get(&campaign.id).copied().unwrap_or_default();
+        let reasons = stop_reasons(&campaign, delivered, now);
         if campaign.status == CampaignStatus::Awaiting {
+            // Only those that have not ended yet are due.
             if reasons.is_empty() {
                 set_status(db, campaign, CampaignStatus::Running, STARTED, &reasons).await?;
             }
             continue;
-        }
-        if campaign.ends_at.is_some_and(|end| now > end) {
-            reasons.push(StopReason::Date);
         }
         if !reasons.is_empty() {
             set_status(db, campaign, CampaignStatus::Expired, STOPPED, &reasons).await?;
@@ -154,17 +166,16 @@ async fn set_status(
     event: &str,
     reasons: &[StopReason],
 ) -> Result<(), DbErr> {
-    let campaign::Model { id, advertiser_id, name, status: before, .. } = campaign;
+    let campaign::Model { id, status: before, .. } = campaign;
     let db = db.begin().await?;
-    let changed = campaign::Entity::update_many()
+    let mut changed = campaign::Entity::update_many()
         .set(campaign::ActiveModel { status: Set(status), ..Default::default() })
         .filter(campaign::Column::Id.eq(id))
         .filter(campaign::Column::Status.eq(before))
-        .exec(&db)
+        .exec_with_returning(&db)
         .await?;
-    if changed.rows_affected == 0 {
-        return db.rollback().await;
-    }
+    // As it is now: it may have moved to another advertiser since it was loaded.
+    let Some(campaign) = changed.pop() else { return db.rollback().await };
     let event = event_log::ActiveModel {
         // By the same clock as the runs, which `notices` compares it with.
         at: Set(Utc::now()),
@@ -174,21 +185,25 @@ async fn set_status(
         ..Default::default()
     };
     event.insert(&db).await?;
-    let owner = advertiser::Entity::find_by_id(advertiser_id).find_also_related(manager::Entity);
-    if let Some((advertiser, Some(manager))) = owner.one(&db).await? {
-        let fields = json!({ "status": { "from": before, "to": status } });
-        let entry = audit_log::ActiveModel {
-            username: Set(MAINTENANCE.into()),
-            account_id: Set(manager.account_id),
-            advertiser_account_id: Set(Some(advertiser.account_id)),
-            action: Set(AuditAction::Update),
-            context: Set("campaign".into()),
-            context_id: Set(id),
-            parent_id: Set(Some(advertiser_id)),
-            details: Set(json!({ "name": name, "fields": fields })),
-            ..Default::default()
-        };
-        entry.insert(&db).await?;
-    }
+    // The update holds the campaign, so neither can go before the end: deleting either one deletes
+    // the campaign too.
+    let owner = advertiser::Entity::find_by_id(campaign.advertiser_id)
+        .find_both_related(manager::Entity)
+        .one(&db)
+        .await?;
+    let (advertiser, manager) = owner.ok_or(DbErr::RecordNotFound("its advertiser".into()))?;
+    let fields = json!({ "status": { "from": before, "to": status } });
+    let entry = audit_log::ActiveModel {
+        username: Set(MAINTENANCE.into()),
+        account_id: Set(manager.account_id),
+        advertiser_account_id: Set(Some(advertiser.account_id)),
+        action: Set(AuditAction::Update),
+        context: Set("campaign".into()),
+        context_id: Set(id),
+        parent_id: Set(Some(advertiser.id)),
+        details: Set(json!({ "name": campaign.name, "fields": fields })),
+        ..Default::default()
+    };
+    entry.insert(&db).await?;
     db.commit().await
 }

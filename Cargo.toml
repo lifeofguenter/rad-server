@@ -3,7 +3,8 @@ resolver = "3"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.1.0"
+# Releases take their version from the tag (REOXIDE_VERSION), so this one stays.
+version = "0.0.0"
 edition = "2024"
 license = "GPL-3.0-only"
 publish = false

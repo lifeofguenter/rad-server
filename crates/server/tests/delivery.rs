@@ -2,7 +2,9 @@
 
 mod common;
 
-use common::{Server, World, browser, run};
+use std::collections::BTreeMap;
+
+use common::{Server, World, browser, eventually, run};
 use reoxide_entity::enums::*;
 use reoxide_entity::{
     account_preference, ad_stat, banner, campaign, campaign_tracker, conversion, conversion_value,
@@ -30,12 +32,18 @@ async fn view(server: &Server, client: &Client, html: &str) {
     assert_eq!(response.headers()["content-type"], "image/gif");
 }
 
+/// Banner, zone, impressions and clicks, whichever operation interval they fell into: one can end
+/// between two requests of a test.
 async fn totals(world: &World) -> Vec<(i64, i64, i64, i64)> {
-    let rows = ad_stat::Entity::find().all(&world.db).await.unwrap();
-    let mut rows: Vec<_> =
-        rows.iter().map(|r| (r.banner_id, r.zone_id, r.impressions, r.clicks)).collect();
-    rows.sort_unstable();
-    rows
+    let mut totals = BTreeMap::<_, (i64, i64)>::new();
+    for row in ad_stat::Entity::find().all(&world.db).await.unwrap() {
+        let total = totals.entry((row.banner_id, row.zone_id)).or_default();
+        *total = (total.0 + row.impressions, total.1 + row.clicks);
+    }
+    totals
+        .into_iter()
+        .map(|((banner, zone), (views, clicks))| (banner, zone, views, clicks))
+        .collect()
 }
 
 struct Scene {
@@ -174,12 +182,11 @@ fn ads_that_stopped_are_neither_counted_nor_followed() {
             .await
             .unwrap();
         // The server picks up changes on its own.
-        let mut left = 100;
-        while ads(&server, &client, &zone.id.to_string()).await["reoxide-0-0"]["width"] != 0 {
-            left -= 1;
-            assert!(left > 0, "the change never arrived");
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        }
+        eventually(async || {
+            let shown = ads(&server, &client, &zone.id.to_string()).await;
+            (shown["reoxide-0-0"]["width"] == 0).then_some(())
+        })
+        .await;
         view(&server, &client, &html).await;
         let click = client.get(address(&html, &format!("{}/d/click", server.url)));
         assert_eq!(click.send().await.unwrap().status(), StatusCode::NOT_FOUND);
@@ -240,7 +247,7 @@ fn nobody_pays_for_a_guessed_click() {
         assert_eq!(response.headers()["location"], "https://shop.example/landing");
 
         // Zones nobody has ever heard of do not get statistics.
-        click(format!("b={}&z=987654", banner.id), "").await;
+        click(format!("bannerid={}&zoneid=987654", banner.id), "").await;
         click("n=a2".into(), &format!("reoxide_n_a2={}_987655", banner.id)).await;
         server.stop(&world).await;
         assert_eq!(totals(&world).await, [(banner.id, 0, 0, 2), (banner.id, only.id, 0, 1)]);
@@ -278,11 +285,8 @@ fn clicks_lead_to_phones_apps_and_addresses_of_the_page() {
         for (destination, query, location) in [
             ("tel:+4612345678", "&lang=sv", Some("tel:+4612345678")),
             ("myapp://offer/5", "", Some("myapp://offer/5")),
-            (
-                "{landing}",
-                "&landing=https%3A%2F%2Fshop.example%2Fa%2Fb",
-                Some("https://shop.example/a/b"),
-            ),
+            // The page fills in the rest of an address, but does not decide whose it is.
+            ("{landing}", "&landing=https%3A%2F%2Fshop.example%2Fa%2Fb", None),
             (
                 "https://shop.example/{topic}/",
                 "&topic=men%2Fshoes",
@@ -607,7 +611,7 @@ fn a_click_leads_to_a_conversion_with_its_values() {
             .filter(|row| !row.browser.is_empty())
             .map(|row| [&row.browser, &row.os, &row.language].map(String::as_str))
             .collect();
-        assert_eq!(about, [["Chrome 120.0.0.0", "Windows 10.0", "sv-SE"]]);
+        assert_eq!(about, [["Chrome 120.0.0.0", "Windows 10", "sv-SE"]]);
         let mut zones: Vec<_> = stored.iter().map(|conversion| conversion.zone_id).collect();
         zones.sort_unstable();
         assert_eq!(zones, [0, zone.id, zone.id]);

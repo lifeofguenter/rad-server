@@ -2,6 +2,8 @@
 
 mod common;
 
+use std::collections::BTreeMap;
+
 use common::{Agency, Server, World, browser, eventually, run};
 use reoxide_entity::enums::*;
 use reoxide_entity::{
@@ -41,13 +43,18 @@ async fn text(server: &Server, client: &Client, path: &str) -> String {
     server.get(client, path).await.text().await.unwrap()
 }
 
-/// Banner, zone, impressions and clicks.
+/// Banner, zone, impressions and clicks, whichever operation interval they fell into: one can end
+/// between two requests of a test.
 async fn totals(world: &World) -> Vec<(i64, i64, i64, i64)> {
-    let rows = ad_stat::Entity::find().all(&world.db).await.unwrap();
-    let mut rows: Vec<_> =
-        rows.iter().map(|r| (r.banner_id, r.zone_id, r.impressions, r.clicks)).collect();
-    rows.sort_unstable();
-    rows
+    let mut totals = BTreeMap::<_, (i64, i64)>::new();
+    for row in ad_stat::Entity::find().all(&world.db).await.unwrap() {
+        let total = totals.entry((row.banner_id, row.zone_id)).or_default();
+        *total = (total.0 + row.impressions, total.1 + row.clicks);
+    }
+    totals
+        .into_iter()
+        .map(|((banner, zone), (views, clicks))| (banner, zone, views, clicks))
+        .collect()
 }
 
 async fn settings(world: &World, change: impl FnOnce(&mut Settings)) {
@@ -219,6 +226,26 @@ fn clicks_in_emails_need_no_signature() {
         assert_eq!(click(zone.id).await.status(), StatusCode::FORBIDDEN);
         server.stop(&world).await;
         assert_eq!(totals(&world).await, [(banner.id, email.id, 0, 1)]);
+    });
+}
+
+#[test]
+fn clicks_without_a_signature_only_count_for_zones_that_have_the_ad() {
+    run(async |world| {
+        let Scene { banner, zone, .. } = scene(&world, 0, 0).await;
+        // A zone of another manager, which never had the ad.
+        let foreign = world.zone(&world.agency().await).await;
+        let server = world.serve().await;
+        let forged = format!("/d/click?b={}&z={}&t=1&s=made-up&trackonly=1", banner.id, foreign.id);
+        let response = server.get(&browser(), &forged).await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN, "signed parameters need a signature");
+        // Revive's parameters need none, as links in emails and image tags cannot carry one.
+        for zone_id in [foreign.id, zone.id] {
+            let path = format!("/d/click?bannerid={}&zoneid={zone_id}&trackonly=1", banner.id);
+            assert_eq!(server.get(&browser(), &path).await.status(), StatusCode::NO_CONTENT);
+        }
+        server.stop(&world).await;
+        assert_eq!(totals(&world).await, [(banner.id, 0, 0, 1), (banner.id, zone.id, 0, 1)]);
     });
 }
 

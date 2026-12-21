@@ -16,10 +16,11 @@ use reoxide_entity::setting;
 use reqwest::header::LAST_MODIFIED;
 use reqwest::{Client, Method, Response};
 use sea_orm::sea_query::OnConflict;
-use sea_orm::{ActiveValue::Set, ConnectionTrait, DbErr, EntityTrait};
+use sea_orm::{ActiveValue::Set, ConnectionTrait, DbErr, EntityTrait, TransactionTrait};
 use serde::{Deserialize, Serialize};
 
 use crate::app::App;
+use crate::maintenance::{holding, try_lock};
 
 pub const EDITION: &str = "GeoLite2-City";
 /// Its row among the settings, which the others neither show nor change.
@@ -27,6 +28,9 @@ const NAME: &str = "maxmind";
 /// Several times of what it was in 2026. Both are held in memory.
 const MAX_ARCHIVE: usize = 200 * 1024 * 1024;
 const MAX_DATABASE: u64 = 400 * 1024 * 1024;
+/// Held while a server looks for a newer database, so that servers that start at the same time
+/// download it once. MaxMind allows few downloads a day.
+const LOCK: i64 = 7_265_111;
 
 /// What an administrator has entered, and what came of it.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -130,8 +134,21 @@ pub fn license_key(app: &App, maxmind: &MaxMind) -> Option<String> {
     String::from_utf8(app.vault.open(NAME, &sealed)?).ok()
 }
 
-/// Looks for a newer database once a day. What is there stays in use if that fails.
+/// Looks for a newer database once a day, unless another server is doing so right now. What is
+/// there stays in use if that fails.
 pub async fn update_if_due(app: &App, now: DateTime<Utc>) -> anyhow::Result<()> {
+    let lock = app.db.begin().await?;
+    if !try_lock(&lock, LOCK).await? {
+        return Ok(());
+    }
+    let result = holding(&lock, look_for_update(app, now)).await;
+    // Nothing is written with the lock. A transaction that is only dropped would keep it until
+    // the pool takes its connection back, and the next look might find it still taken.
+    lock.rollback().await?;
+    result
+}
+
+async fn look_for_update(app: &App, now: DateTime<Utc>) -> anyhow::Result<()> {
     let mut maxmind = MaxMind::load(&app.db).await?;
     let fixed = app.options.maxmind_account();
     if let Some((id, _)) = fixed

@@ -258,6 +258,40 @@ describe("variables of a tracker", () => {
     });
   });
 
+  test("keep what is typed while they are saved, and get their ids", async () => {
+    let stored = { variable_method: "default", variables: [variable(1, "total")] };
+    let finish = () => {};
+    const sent = answer({
+      ...TRACKER_PAGE,
+      "GET /trackers/1/variables": () => stored,
+      "GET /websites": [],
+      "PUT /trackers/1/variables": async () => {
+        await new Promise<void>((resolve) => (finish = resolve));
+        stored = { variable_method: "default", variables: [variable(1, "total"), variable(2, "items")] };
+        return stored;
+      },
+    });
+    const { user } = open("/trackers/1/variables");
+    await screen.findByRole("region", { name: "total" });
+    await user.click(screen.getByRole("button", { name: "Add variable" }));
+    const added = within(screen.getByRole("region", { name: "Variable 2" }));
+    await user.type(added.getByRole("textbox", { name: /^Name/ }), "items");
+    await user.click(screen.getByRole("button", { name: "Save changes" }));
+    await waitFor(() => expect(last(sent, "PUT")).toBeDefined());
+    const description = () => within(screen.getByRole("region", { name: "total" })).getByRole("textbox", { name: "Description" });
+    await user.type(description(), "Basket");
+    finish();
+    await screen.findByText("Saved");
+    await waitFor(() => expect(screen.getByRole("button", { name: "Save changes" })).not.toHaveAttribute("aria-busy"));
+    expect(description()).toHaveValue("Basket");
+    await user.click(screen.getByRole("button", { name: "Save changes" }));
+    await waitFor(() => expect(sent.filter(({ method }) => method === "PUT")).toHaveLength(2));
+    expect(last(sent, "PUT")).toEqual({
+      variable_method: "default",
+      variables: [variable(1, "total", { description: "Basket" }), variable(2, "items")],
+    });
+  });
+
   test("say when there are none", async () => {
     answer({ ...TRACKER_PAGE, "GET /trackers/1/variables": { variable_method: "js", variables: [] }, "GET /websites": [] });
     open("/trackers/1/variables");

@@ -240,24 +240,18 @@ impl AllPreferences {
         for account in accounts.into_iter().flatten() {
             merged.extend(self.own.get(&account).cloned().unwrap_or_default());
         }
-        // One value that no longer fits must not cost the others.
-        loop {
-            match Preferences::deserialize(&Value::Object(merged.clone())) {
-                Ok(preferences) => return preferences,
-                Err(error) => {
-                    let names: Vec<String> = merged.keys().cloned().collect();
-                    let is_bad = |name: &String| {
-                        let single = Map::from_iter([(name.clone(), merged[name].clone())]);
-                        Preferences::deserialize(&Value::Object(single)).is_err()
-                    };
-                    let Some(name) = names.into_iter().find(is_bad) else {
-                        return Preferences::default();
-                    };
-                    tracing::error!(account_id, name, %error, "invalid preference");
-                    merged.remove(&name);
-                }
-            }
+        if let Ok(preferences) = Preferences::deserialize(&Value::Object(merged.clone())) {
+            return preferences;
         }
+        // One value that no longer fits must not cost the others.
+        merged.retain(|name, value| {
+            let single = Map::from_iter([(name.clone(), value.clone())]);
+            let Err(error) = Preferences::deserialize(&Value::Object(single)) else { return true };
+            tracing::error!(account_id, name, %error, "invalid preference");
+            false
+        });
+        // Each field has a default of its own, so what fits alone fits together.
+        Preferences::deserialize(&Value::Object(merged)).unwrap_or_default()
     }
 }
 

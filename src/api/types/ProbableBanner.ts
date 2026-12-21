@@ -8,4 +8,8 @@ priority: number,
 /**
  * From 0 to 1. Empty for override ads, which go before everything else.
  */
-probability: number | null, campaign_weight: number, weight: number, has_rules: boolean, has_caps: boolean, };
+probability: number | null, campaign_weight: number, weight: number, has_rules: boolean, 
+/**
+ * Caps of the banner, and those of its campaign, which are set in different places.
+ */
+banner_caps: boolean, campaign_caps: boolean, };

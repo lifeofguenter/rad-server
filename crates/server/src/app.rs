@@ -11,6 +11,7 @@ use reoxide_core::signing::Signer;
 use sea_orm::{ConnectOptions, Database, DatabaseConnection};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::AbortOnDropHandle;
 
 use crate::admin::factors::Passkeys;
 use crate::catalog::{self, Snapshot};
@@ -29,12 +30,17 @@ const VERSION: &str = "{reoxide}:version";
 const CHECK_INTERVAL: Duration = Duration::from_secs(1);
 /// Reload now and then even without a known change.
 const CHECKS_PER_RELOAD: u32 = 300;
+/// How long a query waits for a connection, including making one: Postgres answers in
+/// milliseconds when it can. Without a limit, sqlx waits half a minute.
+const DATABASE_PATIENCE: Duration = Duration::from_secs(5);
 
 pub struct App {
     pub options: Options,
     pub db: DatabaseConnection,
     pub redis: ConnectionManager,
     pub snapshot: ArcSwap<Snapshot>,
+    /// Loads of the snapshot take turns, so that an older one never replaces a newer one.
+    loading: tokio::sync::Mutex<()>,
     pub geo: ArcSwap<GeoDatabases>,
     pub counter: Counter,
     pub signer: Signer,
@@ -56,7 +62,7 @@ impl App {
     pub async fn start(options: Options) -> anyhow::Result<(Arc<Self>, JoinHandle<()>)> {
         options.check()?;
         let mut database = ConnectOptions::new(&options.database_url);
-        database.sqlx_logging(false).max_connections(20);
+        database.sqlx_logging(false).max_connections(20).acquire_timeout(DATABASE_PATIENCE);
         let db = Database::connect(database).await?;
         let redis = redis::Client::open(options.redis_url.as_str())?;
         let config = redis::aio::ConnectionManagerConfig::new()
@@ -66,9 +72,11 @@ impl App {
         let (counter, task) = Counter::start(redis.clone(), db.clone());
         // Before the data, or a change in between would go unnoticed.
         let first_version = redis.clone().get(VERSION).await?;
+        crate::delivery::client::prepare();
         let app = Self {
             first_version,
             snapshot: ArcSwap::from_pointee(catalog::load(&db).await?),
+            loading: tokio::sync::Mutex::new(()),
             geo: ArcSwap::from_pointee(GeoDatabases::open(&options.geoip_databases, None)),
             signer: Signer::new(options.secret.as_bytes()),
             host_names: HostNames::default(),
@@ -88,8 +96,16 @@ impl App {
     }
 
     pub async fn reload(&self) -> anyhow::Result<()> {
-        self.snapshot.store(Arc::new(catalog::load(&self.db).await?));
+        self.load_snapshot().await?;
         self.refresh_geo().await;
+        Ok(())
+    }
+
+    /// A load that starts after another has been put in use sees at least as much.
+    async fn load_snapshot(&self) -> Result<(), sea_orm::DbErr> {
+        let _turn = self.loading.lock().await;
+        let snapshot = catalog::load(&self.db).await?;
+        self.snapshot.store(Arc::new(snapshot));
         Ok(())
     }
 
@@ -113,11 +129,7 @@ impl App {
             }
         };
         let paths = self.options.geoip_databases.clone();
-        let open = move || GeoDatabases::open(&paths, downloaded);
-        match tokio::task::spawn_blocking(open).await {
-            Ok(databases) => self.geo.store(Arc::new(databases)),
-            Err(error) => tracing::error!(%error, "the GeoIP databases cannot be opened"),
-        }
+        replace_databases(&self.geo, move || GeoDatabases::open(&paths, downloaded)).await;
     }
 
     /// Tells all servers to reload. They do so on their own after a while if this fails.
@@ -147,16 +159,66 @@ impl App {
         let mut redis = self.redis.clone();
         let mut loaded = self.first_version;
         let mut checks = 0;
+        // Reading a GeoIP database from the bucket can take minutes. Changes, such as a campaign
+        // that was paused, must not wait for that.
+        let mut geo: Option<AbortOnDropHandle<()>> = None;
         while stop.run_until_cancelled(tokio::time::sleep(CHECK_INTERVAL)).await.is_some() {
             checks += 1;
             let version = redis.get(VERSION).await.unwrap_or(loaded);
-            if version == loaded && checks < CHECKS_PER_RELOAD {
+            if !is_due(version, loaded, checks) {
                 continue;
             }
-            match self.reload().await {
-                Ok(()) => (loaded, checks) = (version, 0),
-                Err(error) => tracing::error!(%error, "changes cannot be loaded"),
+            if let Err(error) = self.load_snapshot().await {
+                tracing::error!(%error, "changes cannot be loaded");
+                continue;
+            }
+            (loaded, checks) = (version, 0);
+            if geo.as_ref().is_none_or(AbortOnDropHandle::is_finished) {
+                let app = self.clone();
+                geo = Some(AbortOnDropHandle::new(tokio::spawn(async move {
+                    app.refresh_geo().await;
+                })));
             }
         }
+    }
+}
+
+/// Whether the snapshot is loaded again: after a change, and now and then without a known one.
+fn is_due(version: Option<i64>, loaded: Option<i64>, checks: u32) -> bool {
+    version != loaded || checks >= CHECKS_PER_RELOAD
+}
+
+/// Opens GeoIP databases where it may block, and uses them. Keeps those in use if that panics.
+async fn replace_databases(
+    geo: &ArcSwap<GeoDatabases>,
+    open: impl FnOnce() -> GeoDatabases + Send + 'static,
+) {
+    match tokio::task::spawn_blocking(open).await {
+        Ok(databases) => geo.store(Arc::new(databases)),
+        Err(error) => tracing::error!(%error, "the GeoIP databases cannot be opened"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn databases_that_cannot_be_opened_leave_those_in_use() {
+        let geo = ArcSwap::from_pointee(GeoDatabases::default());
+        let in_use = geo.load_full();
+        replace_databases(&geo, || panic!("a broken file")).await;
+        assert!(Arc::ptr_eq(&in_use, &geo.load_full()));
+        replace_databases(&geo, GeoDatabases::default).await;
+        assert!(!Arc::ptr_eq(&in_use, &geo.load_full()), "those that open are used");
+    }
+
+    #[test]
+    fn the_snapshot_is_loaded_after_a_change_and_every_few_minutes() {
+        assert!(!is_due(Some(3), Some(3), 1));
+        assert!(!is_due(None, None, CHECKS_PER_RELOAD - 1));
+        assert!(is_due(Some(4), Some(3), 1));
+        assert!(is_due(Some(1), None, 1));
+        assert!(is_due(Some(3), Some(3), CHECKS_PER_RELOAD));
     }
 }

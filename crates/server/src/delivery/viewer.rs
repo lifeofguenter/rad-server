@@ -119,17 +119,20 @@ impl ViewerCookies {
                 cookies.stored.insert((*name).to_owned(), (*value).to_owned());
             }
         }
-        // Changes come last, whatever order the browser sends the cookies in. Those that start a
-        // new period do so before any of them is counted, or they would drop each other's views.
-        let of = |prefix: &'static str| {
-            pairs.iter().filter(move |(name, _)| name.starts_with(prefix)).copied()
-        };
-        of(CHANGE).for_each(|(_, value)| cookies.state.set(value, State::restart_total));
-        of(SESSION_CHANGE).for_each(|(_, value)| cookies.state.set(value, State::restart_session));
-        of(CHANGE).for_each(|(_, value)| cookies.state.set(value, State::add_change));
-        of(SESSION_CHANGE).for_each(|(_, value)| cookies.state.set(value, State::add_session));
-        let merged = of(CHANGE).chain(of(SESSION_CHANGE)).map(|(name, _)| name.to_owned());
-        cookies.merged.extend(merged);
+        // Changes come last, whatever order the browser sends the cookies in.
+        let changes: Vec<Changed> = pairs
+            .iter()
+            .filter_map(|(name, value)| {
+                let (lasting, suffix) = match name.strip_prefix(CHANGE) {
+                    Some(suffix) => (true, suffix),
+                    None => (false, name.strip_prefix(SESSION_CHANGE)?),
+                };
+                let entries = value.split('.').filter_map(Entry::decode).collect();
+                cookies.merged.push((*name).to_owned());
+                Some(Changed { lasting, suffix, entries })
+            })
+            .collect();
+        cookies.state.merge(&changes);
         cookies.viewer = if cookies.id.is_some() { Viewer::Known } else { Viewer::New };
         cookies
     }
@@ -146,7 +149,66 @@ impl ViewerCookies {
     }
 }
 
+/// The change of one beacon, as a cookie brings it back.
+struct Changed<'a> {
+    /// Totals and times, or else the counts of the session.
+    lasting: bool,
+    /// What the cookies of one change have in common.
+    suffix: &'a str,
+    entries: Vec<Entry>,
+}
+
 impl State {
+    /// Adds the views of changes that were not merged yet. A period of a cap starts with the first
+    /// view that starts it again: views of changes before it belong to the period before, and
+    /// those at the same time or later count, also those of beacons that started it at once.
+    fn merge(&mut self, changes: &[Changed]) {
+        // A change remembers when its view was, for caps with a waiting time, and only those start
+        // again. A view without a time therefore counts.
+        let mut times = HashMap::new();
+        for change in changes.iter().filter(|change| change.lasting) {
+            for entry in change.entries.iter().filter(|entry| entry.kind.is_ascii_lowercase()) {
+                times.insert((change.suffix, entry.kind, entry.id), entry.value);
+            }
+        }
+        let mut views = Vec::new();
+        for change in changes {
+            for entry in &change.entries {
+                if change.lasting && !entry.kind.is_ascii_uppercase() {
+                    self.set_recent(*entry);
+                    continue;
+                }
+                let kind = entry.kind.to_ascii_lowercase();
+                let key = (change.lasting, kind, entry.id);
+                let time = times.get(&(change.suffix, kind, entry.id)).copied();
+                views.push((key, entry.value == RESTART, time));
+            }
+        }
+        let mut starts: HashMap<(bool, char, i64), i64> = HashMap::new();
+        for (key, _, time) in views.iter().filter(|(_, restarts, _)| *restarts) {
+            let time = time.unwrap_or(i64::MIN);
+            starts.entry(*key).and_modify(|start| *start = time.min(*start)).or_insert(time);
+        }
+        for key in starts.keys() {
+            self.count(*key, |_| 0);
+        }
+        for (key, _, time) in views {
+            let start = starts.get(&key).copied();
+            if start.is_none_or(|start| time.is_none_or(|time| time >= start)) {
+                self.count(key, |count| count.saturating_add(1));
+            }
+        }
+    }
+
+    /// Changes a total or a count of the session, and moves it to the end as the latest.
+    fn count(&mut self, (total, kind, id): (bool, char, i64), change: impl FnOnce(i64) -> i64) {
+        if let Some(seen) = self.seen(kind) {
+            let counts = if total { &mut seen.total } else { &mut seen.session };
+            let count = counts.shift_remove(&id).unwrap_or(0);
+            counts.insert(id, change(count));
+        }
+    }
+
     fn set(&mut self, value: &str, apply: fn(&mut Self, Entry)) {
         value.split('.').filter_map(Entry::decode).for_each(|entry| apply(self, entry));
     }
@@ -169,40 +231,6 @@ impl State {
     fn set_session(&mut self, entry: Entry) {
         if let Some(seen) = self.seen(entry.kind) {
             seen.session.insert(entry.id, entry.value);
-        }
-    }
-
-    fn restart_total(&mut self, entry: Entry) {
-        let is_total = entry.kind.is_ascii_uppercase() && entry.value == RESTART;
-        if is_total && let Some(seen) = self.seen(entry.kind.to_ascii_lowercase()) {
-            seen.total.insert(entry.id, 0);
-        }
-    }
-
-    fn restart_session(&mut self, entry: Entry) {
-        if entry.value == RESTART
-            && let Some(seen) = self.seen(entry.kind)
-        {
-            seen.session.insert(entry.id, 0);
-        }
-    }
-
-    /// Every entry stands for one view.
-    fn add_session(&mut self, entry: Entry) {
-        if let Some(seen) = self.seen(entry.kind) {
-            let count = seen.session.shift_remove(&entry.id).unwrap_or(0);
-            seen.session.insert(entry.id, count.saturating_add(1));
-        }
-    }
-
-    /// Totals are written in upper case in a change, because it also holds recent actions.
-    fn add_change(&mut self, entry: Entry) {
-        if !entry.kind.is_ascii_uppercase() {
-            return self.set_recent(entry);
-        }
-        if let Some(seen) = self.seen(entry.kind.to_ascii_lowercase()) {
-            let count = seen.total.shift_remove(&entry.id).unwrap_or(0);
-            seen.total.insert(entry.id, count.saturating_add(1));
         }
     }
 
@@ -261,11 +289,17 @@ impl State {
         cookies
     }
 
+    /// Adds the views of a change made in this request, so that the next ad of the page sees them.
+    /// Every entry stands for one view, and one that starts a new period is its first.
     pub fn apply(&mut self, change: &Change) {
-        change.totals.iter().for_each(|entry| self.restart_total(*entry));
-        change.session.iter().for_each(|entry| self.restart_session(*entry));
-        change.totals.iter().chain(&change.recent).for_each(|entry| self.add_change(*entry));
-        change.session.iter().for_each(|entry| self.add_session(*entry));
+        let totals = change.totals.iter().map(|entry| (true, entry));
+        for (total, entry) in totals.chain(change.session.iter().map(|entry| (false, entry))) {
+            // Totals are written in upper case in a change, which also holds recent actions.
+            let key = (total, entry.kind.to_ascii_lowercase(), entry.id);
+            let restarts = entry.value == RESTART;
+            self.count(key, |count| if restarts { 1 } else { count.saturating_add(1) });
+        }
+        change.recent.iter().for_each(|entry| self.set_recent(*entry));
     }
 }
 
@@ -536,6 +570,48 @@ mod tests {
         }
         let merged = browser.read().state;
         assert_eq!((merged.ads.total[&1], merged.ads.session[&1]), (2, 2));
+    }
+
+    #[test]
+    fn a_new_period_starts_after_the_views_of_the_last_one() {
+        let rule = CapRule { total: 2, session: 2, block: 60 };
+        let at = |now: i64, state: &State| {
+            let mut change = Change::default();
+            change.cap('a', rule, 1, &state.ads, now);
+            change
+        };
+        let mut browser = Browser::default();
+        let first = browser.read();
+        browser.answer(|cookies| cookies.change(&at(NOW, &first.state)));
+        let page = browser.read();
+        browser.answer(|cookies| cookies.state(&page));
+        // The second view fills the period. Its change is not merged when the waiting time is over
+        // and the next view starts a new period.
+        let page = browser.read();
+        browser.answer(|cookies| cookies.change(&at(NOW + 10, &page.state)));
+        let page = browser.read();
+        assert_eq!((page.state.ads.total[&1], page.state.ads.session[&1]), (2, 2));
+        browser.answer(|cookies| cookies.change(&at(NOW + 80, &page.state)));
+        let merged = browser.read().state;
+        assert_eq!((merged.ads.total[&1], merged.ads.session[&1]), (1, 1));
+        assert_eq!(merged.ads.last[&1], NOW + 80);
+    }
+
+    #[test]
+    fn a_view_that_starts_a_new_period_counts_as_its_first_for_the_next_ad_of_the_page() {
+        let mut viewer = Browser::default().read();
+        let rule = CapRule { total: 2, session: 2, block: 60 };
+        let view = |at: i64, state: &mut State| {
+            let mut change = Change::default();
+            change.cap('a', rule, 7, &state.ads, at);
+            state.apply(&change);
+            (state.ads.total[&7], state.ads.session[&7])
+        };
+        assert_eq!(view(NOW, &mut viewer.state), (1, 1));
+        assert_eq!(view(NOW + 1, &mut viewer.state), (2, 2));
+        // Once the waiting time is over, the ad may be shown again, and its periods start again.
+        assert_eq!(view(NOW + 62, &mut viewer.state), (1, 1));
+        assert_eq!(viewer.state.ads.last[&7], NOW + 62);
     }
 
     #[test]

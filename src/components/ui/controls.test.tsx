@@ -1,18 +1,18 @@
 import { render, screen } from "@testing-library/react";
 import { userEvent } from "@testing-library/user-event";
-import { type ComponentProps, useState } from "react";
+import { useState } from "react";
 import { describe, expect, test, vi } from "vitest";
 
-import { Choices, LinesInput, NumberInput, parseNumber } from "@/components/ui/controls";
+import { Choices, LinesInput, NumberInput, type NumberProps, parseNumber } from "@/components/ui/controls";
 
-type NumberProps = Omit<ComponentProps<typeof NumberInput>, "value" | "onChange">;
+type Props = Omit<NumberProps<number | null>, "value" | "onChange" | "empty">;
 
 /** A number box, what the form has of it, and a way for somebody else to change it. */
-function NumberHarness({ initial, ...props }: NumberProps & { initial: number | null }) {
+function NumberHarness({ initial, ...props }: Props & { initial: number | null; empty?: number | null }) {
   const [value, setValue] = useState(initial);
   return (
     <>
-      <NumberInput aria-label="Amount" value={value} onChange={setValue} {...props} />
+      <NumberInput aria-label="Amount" value={value} empty={null} onChange={setValue} {...props} />
       <output aria-label="Value">{JSON.stringify(value)}</output>
       <button type="button" onClick={() => setValue(7)}>
         Seven
@@ -136,6 +136,18 @@ describe("a number box", () => {
     expect(box).toHaveValue("7");
     await user.click(screen.getByRole("button", { name: "Nothing" }));
     expect(box).toHaveValue("");
+  });
+
+  test("reads a comma as a decimal point where no number reaches a thousand", async () => {
+    const user = userEvent.setup();
+    const { unmount } = render(<NumberHarness initial={null} min={-180} max={180} decimals={6} />);
+    await user.type(screen.getByRole("textbox", { name: "Amount" }), "13,405");
+    expect(value()).toBe(13.405);
+    unmount();
+    // Money and counts have no such limit.
+    render(<NumberHarness initial={null} decimals={2} />);
+    await user.type(screen.getByRole("textbox", { name: "Amount" }), "13,405");
+    expect(value()).toBe(13405);
   });
 
   test("reads grouped and spaced numbers", () => {
