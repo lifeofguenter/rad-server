@@ -219,10 +219,12 @@ describe("saving", () => {
         "GET /banners/3": { ...BANNER, is_insecure } as never,
         "GET /banners": [],
       });
-      const { unmount } = open("/banners/3");
+      const { unmount, client } = open("/banners/3");
       await screen.findByLabelText(/^Name/);
       const warning = screen.queryByText(/^Not shown on secure pages/);
       expect(warning !== null, String(is_insecure)).toBe(is_insecure);
+      // The other banners of its campaign are only asked for once the banner is there.
+      await waitFor(() => expect(client.isFetching(), "everything is loaded").toBe(0));
       unmount();
     }
   });

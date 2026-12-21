@@ -1,6 +1,6 @@
 use clap::{Parser, Subcommand};
 use reoxide_migration::{Migrator, MigratorTrait};
-use reoxide_server::admin::{accounts, passwords};
+use reoxide_server::admin::accounts;
 use reoxide_server::options::Options;
 use reoxide_server::{http, sample};
 use sea_orm::{Database, TransactionTrait};
@@ -8,8 +8,14 @@ use tokio::signal::unix::{SignalKind, signal};
 use tokio_util::sync::CancellationToken;
 use tracing_subscriber::EnvFilter;
 
+/// A release has the version of its tag, which CI passes on when it compiles one.
+const VERSION: &str = match option_env!("REOXIDE_VERSION") {
+    Some(version) => version,
+    None => "development",
+};
+
 #[derive(Debug, Parser)]
-#[command(version, about = "Ad server")]
+#[command(version = VERSION, about = "Ad server")]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -26,7 +32,7 @@ enum Command {
         #[arg(long, env = "DATABASE_URL", hide_env_values = true)]
         database_url: String,
     },
-    /// Create an administrator. Takes the password from ADMIN_PASSWORD, or prints a random one.
+    /// Create an administrator. Takes the password from ADMIN_PASSWORD, or asks for it.
     CreateAdmin {
         #[arg(long, env = "DATABASE_URL", hide_env_values = true)]
         database_url: String,
@@ -69,13 +75,13 @@ async fn main() -> anyhow::Result<()> {
         Command::CreateAdmin { database_url, username, email } => {
             let db = Database::connect(database_url).await?;
             let chosen = std::env::var("ADMIN_PASSWORD").ok().filter(|value| !value.is_empty());
-            let password = chosen.clone().unwrap_or_else(passwords::random_token);
+            let password = match chosen {
+                Some(password) => password,
+                None => typed_password()?,
+            };
             let transaction = db.begin().await?;
             accounts::create_admin(&transaction, &username, &email, &password).await?;
             transaction.commit().await?;
-            if chosen.is_none() {
-                println!("{password}");
-            }
             Ok(())
         }
         Command::ResetSecondFactor { database_url, username } => {
@@ -92,4 +98,17 @@ async fn stop_on_signal(stop: CancellationToken) {
         _ = tokio::signal::ctrl_c() => {}
     }
     stop.cancel();
+}
+
+/// Asks twice. Nothing is shown while it is typed, and a program may pass it in two lines.
+fn typed_password() -> anyhow::Result<String> {
+    let ask = |prompt: &str| {
+        let from_input = rpassword::ConfigBuilder::new().input_file_path("/dev/stdin");
+        let config = from_input.output_writer(std::io::stderr()).build();
+        rpassword::prompt_password_with_config(prompt, config)
+    };
+    let password = ask("Password: ")?;
+    anyhow::ensure!(!password.is_empty(), "no password: set ADMIN_PASSWORD, or type one in");
+    anyhow::ensure!(ask("Again: ")? == password, "the passwords differ");
+    Ok(password)
 }

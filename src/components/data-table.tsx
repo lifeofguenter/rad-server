@@ -1,5 +1,5 @@
 import { ChevronLeft, ChevronRight, Triangle } from "lucide-react";
-import { type ReactNode, useCallback, useEffect, useRef, useState } from "react";
+import { type ReactNode, useCallback, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Empty } from "@/components/ui/card";
@@ -90,11 +90,10 @@ export function TableFrame({
   children: ReactNode;
 }) {
   const total = widths.reduce((sum, { width }) => sum + width, 0);
-  const frame = useRef<HTMLDivElement>(null);
   const [isScrolling, setScrolling] = useState(false);
-  useEffect(() => {
-    const element = frame.current;
-    if (!element) return;
+  // Watches the frame while it is shown: React hands over the element, and calls what this
+  // returns once it is gone.
+  const frame = useCallback((element: HTMLDivElement) => {
     const observer = new ResizeObserver(() =>
       setScrolling(element.scrollWidth > element.clientWidth),
     );

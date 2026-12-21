@@ -95,6 +95,32 @@ test.describe("async tags", () => {
     });
   }
 
+  test("tell the server what Chromium keeps out of its user agent", async ({
+    page,
+    inventory,
+    publish,
+    browserName,
+  }) => {
+    test.skip(browserName !== "chromium", "only Chromium browsers report it");
+    const ad = await inventory.ad();
+    const requests = watch(page, "/d/async.json");
+    await page.goto(publish(await ad.tag("async")));
+    await expect(frame(page).getByText(ad.word), "the ad is shown").toBeVisible();
+    const sent = new URL(requests.map(({ url }) => url).join("")).searchParams;
+    type Agent = { getHighEntropyValues: (hints: string[]) => Promise<Record<string, string>> };
+    const reported = await page.evaluate(async () => {
+      const agent = (navigator as unknown as { userAgentData: Agent }).userAgentData;
+      const values = await agent.getHighEntropyValues(["platformVersion", "fullVersionList"]);
+      const brands = values.fullVersionList as unknown as { brand: string; version: string }[];
+      const joined = brands.map(({ brand, version }) => `${brand}/${version}`).join(";");
+      return { platform: values.platform, platformVersion: values.platformVersion, brands: joined };
+    });
+    expect(sent.get("uap"), "the system").toBe(reported.platform);
+    expect(sent.get("uapv"), "its version").toBe(reported.platformVersion);
+    expect(reported.brands, "the browser reports its full versions").toContain("Chromium/");
+    expect(sent.get("uafv"), "the full versions of the browser").toBe(reported.brands);
+  });
+
   test("leave pages alone when there is nothing to show", async ({ page, inventory, publish }) => {
     const ad = await inventory.ad();
     const errors: Error[] = [];
@@ -291,6 +317,43 @@ test("HTML5 ads run on their own, with their files, and lead to the shop", async
   const opened = context.waitForEvent("page");
   await creative.getByRole("button", { name: "Buy" }).click();
   await expect(await opened, "the click leads to the shop").toHaveURL(landing);
+});
+
+test("HTML5 ads count their view once, also when they go to another page", async ({ page, inventory, publish }) => {
+  const html = `<html><body><script>
+    if (location.search.indexOf("page=2") < 0) {
+      document.write('<button onclick="location.replace(location.href + \\'&page=2\\')">Next</button>');
+    } else {
+      document.write("<p>Second page</p>");
+    }
+  </script></body></html>`;
+  const ad = await inventory.ad({ kind: "html5", file: archive({ "index.html": html }) });
+  // In the order they are sent, which answers do not keep.
+  const views: string[] = [];
+  page.on("request", (request) => {
+    if (new URL(request.url()).pathname === "/d/view") views.push(request.url());
+  });
+  await page.goto(publish(await ad.tag("async")));
+  const creative = frame(page).frameLocator("iframe");
+  await expect(creative.getByRole("button", { name: "Next" }), "the ad is shown").toBeVisible();
+  await expect.poll(() => views.length, "the view is counted").toBe(1);
+  const outer = await (await page.locator('iframe[title="Advertisement"]').elementHandle())?.contentFrame();
+  if (!outer) throw new Error("The ad has a frame");
+  // Runs after what the ad server's frame does when the ad loads, as it is added later.
+  await outer.evaluate(() => {
+    const ad = document.querySelector("iframe");
+    ad?.addEventListener("load", () => document.body.setAttribute("data-loaded", "again"));
+  });
+  await creative.getByRole("button", { name: "Next" }).click();
+  await expect(creative.getByText("Second page"), "the ad goes on").toBeVisible();
+  await expect(frame(page).locator("body[data-loaded=again]"), "its frame has noticed").toBeAttached();
+  // Sent by the same frame afterwards, so it is seen after anything that the load sent.
+  const marker = `${new URL(views[0] ?? "").origin}/d/view?marker=1`;
+  await outer.evaluate((url) => {
+    new Image().src = url;
+  }, marker);
+  await expect.poll(() => views.includes(marker), "the marker is sent").toBe(true);
+  expect(views.filter((url) => url !== marker), "the view is counted once").toHaveLength(1);
 });
 
 test("a sale after a click is recorded with its values", async ({

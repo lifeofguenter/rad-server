@@ -23,6 +23,11 @@ use crate::options::{Options, Role, requested_host};
 use crate::{admin, delivery, maintenance};
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long the end of the server waits for open requests, such as an upload. What follows must
+/// still fit into the time that is left before the server is killed, often 10 or 30 seconds.
+const SHUTDOWN_PATIENCE: Duration = Duration::from_secs(5);
+/// How long `/health` waits for each database. Ads are served without them.
+const HEALTH_PATIENCE: Duration = Duration::from_secs(1);
 /// Nothing here belongs into a search engine, and crawlers should neither see nor click ads.
 const ROBOTS: &str = "User-agent: *\nDisallow: /\n";
 
@@ -54,14 +59,23 @@ async fn not_for_admin_host(State(app): State<Arc<App>>, request: Request, next:
 }
 
 /// Ads are served from memory, so a server stays healthy while a database is away. The answer
-/// still says so.
+/// still says so, without waiting long for a database that does not answer.
 async fn health(State(app): State<Arc<App>>) -> Json<Value> {
-    let redis = app.redis.clone().ping::<String>().await.is_ok();
-    let database = app.db.ping().await.is_ok();
+    let mut redis = app.redis.clone();
+    let (redis, database) = tokio::join!(
+        answers(async move { redis.ping::<String>().await.is_ok() }),
+        answers(async { app.db.ping().await.is_ok() }),
+    );
     Json(json!({ "redis": redis, "database": database }))
 }
 
-/// Runs until `stop` is cancelled, then finishes open requests and stores all events.
+/// Whether a check succeeds in time.
+async fn answers(check: impl Future<Output = bool>) -> bool {
+    tokio::time::timeout(HEALTH_PATIENCE, check).await.unwrap_or(false)
+}
+
+/// Runs until `stop` is cancelled, then finishes open requests for a few seconds and stores all
+/// events.
 pub async fn serve(options: Options, stop: CancellationToken) -> anyhow::Result<()> {
     let listener = TcpListener::bind(options.listen).await?;
     serve_on(listener, options, stop).await
@@ -85,8 +99,21 @@ pub async fn serve_on(
     }
     tracing::info!(address = %listener.local_addr()?, "ready");
     let service = router(app.clone()).into_make_service_with_connect_info::<SocketAddr>();
-    let served =
-        axum::serve(listener, service).with_graceful_shutdown(stop.clone().cancelled_owned()).await;
+    let server =
+        axum::serve(listener, service).with_graceful_shutdown(stop.clone().cancelled_owned());
+    let deadline = async {
+        stop.cancelled().await;
+        tokio::time::sleep(SHUTDOWN_PATIENCE).await;
+    };
+    let served = tokio::select! {
+        served = server => served,
+        () = deadline => {
+            // The events in memory must reach a database before the server is killed. What these
+            // requests count once the counter is closed is logged as lost.
+            tracing::warn!("requests that are still open are cut off");
+            Ok(())
+        }
+    };
 
     // Nothing may count events any more once the counter is closed.
     stop.cancel();

@@ -16,7 +16,7 @@ use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter,
 };
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
 
 /// What the environment of whoever runs the tests may set for the program.
@@ -59,7 +59,17 @@ fn program(folder: &Path) -> Command {
 
 /// What a command printed, and how it ended.
 async fn finish(command: &mut Command) -> (Option<i32>, String, String) {
-    let output = command.output().await.unwrap();
+    typed(command, "").await
+}
+
+/// Runs the program with what somebody types in.
+async fn typed(command: &mut Command, input: &str) -> (Option<i32>, String, String) {
+    let streams = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = streams.spawn().unwrap();
+    let mut keyboard = child.stdin.take().unwrap();
+    keyboard.write_all(input.as_bytes()).await.unwrap();
+    drop(keyboard);
+    let output = child.wait_with_output().await.unwrap();
     let text = |bytes: Vec<u8>| String::from_utf8(bytes).unwrap();
     (output.status.code(), text(output.stdout), text(output.stderr))
 }
@@ -142,7 +152,7 @@ fn the_help_names_every_command() {
             its ads. For trying the server\n  \
             migrate              Bring the database schema up to date\n  \
             create-admin         Create an administrator. Takes the password from \
-            ADMIN_PASSWORD, or prints a random one\n  \
+            ADMIN_PASSWORD, or asks for it\n  \
             reset-second-factor  Forget somebody's passkeys, authenticator app and recovery \
             codes. They set up new ones at the next login\n  \
             help                 Print this message or the help of the given subcommand(s)\n\n\
@@ -152,7 +162,8 @@ fn the_help_names_every_command() {
         assert_eq!(help, expected);
         let (code, version, _) = finish(program(folder.path()).arg("--version")).await;
         assert_eq!(code, Some(0));
-        assert_eq!(version, format!("reoxide-server {}\n", env!("CARGO_PKG_VERSION")));
+        let expected = option_env!("REOXIDE_VERSION").unwrap_or("development");
+        assert_eq!(version, format!("reoxide-server {expected}\n"));
     });
 }
 
@@ -209,26 +220,40 @@ async fn can_log_in(world: &World, username: &str, password: &str) -> bool {
 }
 
 #[test]
-fn administrators_get_the_password_that_was_chosen_or_a_random_one() {
+fn administrators_get_the_password_that_was_chosen_or_typed_in() {
     run(async |world| {
         let folder = tempfile::tempdir().unwrap();
         let mut chosen = program(folder.path());
         chosen.args(["create-admin", "--username", "root", "--email", "root@example.com"]);
-        chosen.env("DATABASE_URL", &world.database_url).env("ADMIN_PASSWORD", PASSWORD);
+        chosen.env("DATABASE_URL", &world.database_url).env("ADMIN_PASSWORD", PASSWORD.as_str());
         let (code, printed, error) = finish(&mut chosen).await;
         assert_eq!((code, printed.as_str()), (Some(0), ""), "{error}");
-        assert!(can_log_in(&world, "root", PASSWORD).await);
+        assert!(can_log_in(&world, "root", PASSWORD.as_str()).await);
 
-        let mut random = program(folder.path());
-        random.args(["create-admin", "--database-url", &world.database_url]);
-        random.args(["--username", "second", "--email", "second@example.com"]);
-        random.env("ADMIN_PASSWORD", "");
-        let (code, printed, error) = finish(&mut random).await;
-        assert_eq!(code, Some(0), "{error}");
-        let password = printed.strip_suffix('\n').unwrap();
-        assert_eq!(password.len(), 64, "{printed}");
-        assert!(password.chars().all(|c| c.is_ascii_hexdigit()));
-        assert!(can_log_in(&world, "second", password).await);
+        // Typed in twice, and never shown, as logs may keep what a program writes.
+        let create = |username: &str| {
+            let mut command = program(folder.path());
+            let email = format!("{username}@example.com");
+            command.args(["create-admin", "--database-url", &world.database_url]);
+            command.args(["--username", username, "--email", &email]).env("ADMIN_PASSWORD", "");
+            command
+        };
+        let twice = format!("{0}\n{0}\n", *PASSWORD);
+        let (code, printed, error) = typed(&mut create("second"), &twice).await;
+        assert_eq!((code, printed.as_str()), (Some(0), ""), "{error}");
+        assert!(!error.contains(PASSWORD.as_str()), "{error}");
+        assert!(can_log_in(&world, "second", &PASSWORD).await);
+
+        // Without the same password twice, nobody is added.
+        let (code, _, error) =
+            typed(&mut create("third"), &format!("{0}\n{0}!\n", *PASSWORD)).await;
+        assert_eq!(code, Some(1), "{error}");
+        assert!(error.contains("the passwords differ"), "{error}");
+        let (code, _, error) = finish(&mut create("fourth")).await;
+        assert_eq!(code, Some(1), "{error}");
+        assert!(error.contains("ADMIN_PASSWORD"), "{error}");
+        let added = user::Entity::find().filter(user::Column::Username.is_in(["third", "fourth"]));
+        assert_eq!(added.count(&world.db).await.unwrap(), 0);
     });
 }
 
@@ -309,5 +334,30 @@ fn the_sample_page_starts_and_stops_cleanly() {
             advertiser::Entity::find().filter(advertiser::Column::Name.eq("Sample advertiser"));
         let sample = sample.one(&world.db).await.unwrap().unwrap();
         assert_eq!(sample.manager_id, agency.manager.id);
+    });
+}
+
+#[test]
+fn a_request_that_does_not_end_does_not_keep_the_server_from_stopping() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    run(async |world| {
+        world.postpone_maintenance().await;
+        let server = world.serve().await;
+        // A login whose body never comes. The admin waits ten minutes for it.
+        let address = server.url.trim_start_matches("http://");
+        let mut login = tokio::net::TcpStream::connect(address).await.unwrap();
+        let head = "POST /api/session HTTP/1.1\r\nHost: localhost\r\n\
+                    Content-Type: application/json\r\nX-Requested-With: test\r\n\
+                    Content-Length: 100\r\nExpect: 100-continue\r\n\r\n";
+        login.write_all(head.as_bytes()).await.unwrap();
+        // Sent once the server reads the body.
+        let mut answer = [0; 25];
+        login.read_exact(&mut answer).await.unwrap();
+        assert_eq!(&answer, b"HTTP/1.1 100 Continue\r\n\r\n");
+        login.write_all(b"{\"username\":").await.unwrap();
+
+        let stopped = tokio::time::timeout(Duration::from_secs(30), server.stop(&world)).await;
+        stopped.expect("it stops without the request");
+        assert!(common::LOG.lock().contains("requests that are still open are cut off"));
     });
 }

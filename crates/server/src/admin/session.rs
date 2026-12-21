@@ -63,8 +63,8 @@ fn key(token: &str) -> String {
 }
 
 pub fn mark(user: &user::Model) -> String {
-    let password = user.password_hash.as_deref().unwrap_or_default();
-    digest(&format!("{password}\n{}", user.factors_version))[..16].to_owned()
+    let hash = user.password_hash.as_deref().unwrap_or_default();
+    digest(&format!("{hash}\n{}", user.factors_version))[..16].to_owned()
 }
 
 pub async fn store(

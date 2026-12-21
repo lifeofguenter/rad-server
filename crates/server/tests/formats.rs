@@ -201,7 +201,7 @@ fn overlays_and_ads_of_other_networks() {
         row.update(&world.db).await.unwrap();
         let network = json!({ "wrapped_url": "https://other.example/vast?id=1&cb={random}&on={pageurl}&t={topic_enc}" });
         let network = video_banner(&world, &campaign, BannerKind::VideoInline, network).await;
-        let own = json!({ "file_url": "https://cdn.example/ad.mp4", "click_url": "{landing}" });
+        let own = json!({ "file_url": "https://cdn.example/ad.mp4", "click_url": "https://shop.example/{section}" });
         let own = video_banner(&world, &campaign, BannerKind::VideoInline, own).await;
         // Nobody should see an ad that is not understood.
         let broken = json!({ "no_such_field": 1 });
@@ -209,7 +209,7 @@ fn overlays_and_ads_of_other_networks() {
 
         let server = world.serve().await;
         let client = browser();
-        let page = "&loc=https%3A%2F%2Fnews.example%2Fa&topic=a%26b&landing=https%3A%2F%2Fshop.example%2Fa";
+        let page = "&loc=https%3A%2F%2Fnews.example%2Fa&topic=a%26b&section=a";
         let vast = async |id: i64| {
             let response = server.get(&client, &format!("/d/vast?bannerid={id}{page}")).await;
             response.text().await.unwrap()

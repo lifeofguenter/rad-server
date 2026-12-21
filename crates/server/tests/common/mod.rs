@@ -237,15 +237,16 @@ impl World {
     }
 }
 
-/// The password of all users in tests.
-pub const PASSWORD: &str = "correct horse battery";
+/// The password of all users in tests, new in every run.
+pub static PASSWORD: LazyLock<String> =
+    LazyLock::new(reoxide_server::admin::passwords::random_token);
 
 impl World {
     /// A user who can log in, linked to one account.
     pub async fn user(&self, account_id: i64, username: &str, permissions: &[Permission]) -> i64 {
         static HASH: tokio::sync::OnceCell<String> = tokio::sync::OnceCell::const_new();
         let hash = HASH
-            .get_or_init(async || reoxide_server::admin::passwords::hash(PASSWORD).await.unwrap());
+            .get_or_init(async || reoxide_server::admin::passwords::hash(&PASSWORD).await.unwrap());
         let user = user::ActiveModel {
             username: Set(username.into()),
             name: Set(username.into()),
@@ -271,7 +272,7 @@ impl World {
 }
 
 pub fn password_of(username: &str) -> serde_json::Value {
-    serde_json::json!({ "username": username, "password": PASSWORD })
+    serde_json::json!({ "username": username, "password": PASSWORD.as_str() })
 }
 
 /// Somebody using the admin API.
@@ -573,4 +574,17 @@ pub async fn eventually<T>(mut probe: impl AsyncFnMut() -> Option<T>) -> T {
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     panic!("it did not happen in time");
+}
+
+/// How many connections to the database of the test wait for a lock.
+pub async fn waiting_for_locks(world: &World) -> i64 {
+    use sea_orm::sea_query::{Asterisk, Expr, ExprTrait, Func, Query};
+    let query = Query::select()
+        .expr_as(Func::count(Expr::col(Asterisk)), "waiting")
+        .from("pg_stat_activity")
+        .and_where(Expr::col("wait_event_type").eq("Lock"))
+        .and_where(Expr::col("datname").eq(Func::cust("current_database")))
+        .to_owned();
+    let row = world.db.query_one(&query).await.unwrap().unwrap();
+    row.try_get("", "waiting").unwrap()
 }

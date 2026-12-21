@@ -25,7 +25,7 @@ fn code(server: &Server) -> Option<String> {
 fn first(username: &str) -> Value {
     json!({
         "username": username, "email": format!("{}@example.com", username.trim()),
-        "password": PASSWORD,
+        "password": PASSWORD.as_str(),
         "timezone": "Europe/Stockholm",
     })
 }
@@ -191,7 +191,7 @@ fn the_command_line_closes_the_page_too() {
     run(async |world: World| {
         let server = world.serve().await;
         let path = format!("/setup/{}", code(&server).unwrap());
-        create_admin(&world.db, "root", "root@example.com", PASSWORD).await.unwrap();
+        create_admin(&world.db, "root", "root@example.com", PASSWORD.as_str()).await.unwrap();
         Client::new(&server).get(&path).await.fails(409);
         Client::new(&server).post(&path, first("thief")).await.fails(409);
         assert_eq!(Client::new(&server).get("/start").await.ok()["needs_setup"], false);
@@ -442,7 +442,7 @@ fn the_sample_is_there_once_and_belongs_to_the_first_administrator() {
         assert!(page().await.contains("No zones"));
 
         // Further administrators do not get the manager.
-        create_admin(&world.db, "second", "second@example.com", PASSWORD).await.unwrap();
+        create_admin(&world.db, "second", "second@example.com", PASSWORD.as_str()).await.unwrap();
         let links = account_user::Entity::find().count(&world.db).await.unwrap();
         assert_eq!(links, 3, "two for the first, one for the second");
         server.stop(&world).await;

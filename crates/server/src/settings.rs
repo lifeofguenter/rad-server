@@ -268,8 +268,9 @@ impl Settings {
         db: &impl ConnectionTrait,
         is_wanted: impl Fn(&str) -> bool,
     ) -> Result<(), DbErr> {
-        let value = serde_json::to_value(self).expect("settings are plain data");
-        let serde_json::Value::Object(groups) = value else { unreachable!("a struct") };
+        let groups = serde_json::to_value(self).and_then(serde_json::from_value);
+        let groups: serde_json::Map<String, serde_json::Value> =
+            groups.expect("settings are a struct of plain data");
         let rows: Vec<_> = groups
             .into_iter()
             .filter(|(name, _)| is_wanted(name))

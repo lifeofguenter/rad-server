@@ -62,8 +62,9 @@ fn the_interface_is_embedded() {
         }
         assert_eq!(server.get(&client, "/assets/missing.js").await.status(), 404);
         assert_eq!(server.get(&client, "/api/missing").await.status(), 404);
+        // Pages are only read: the router answers other methods by itself.
         let posted = client.post(format!("{}/campaigns", server.url)).send().await.unwrap();
-        assert!(posted.status().is_client_error());
+        assert_eq!(posted.status(), 405);
         server.stop(&world).await;
     });
 }

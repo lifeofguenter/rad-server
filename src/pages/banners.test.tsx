@@ -108,7 +108,7 @@ const names = () =>
 type Upload = { method: string; path: string; form: Record<string, unknown>; parts: FormData };
 
 /** Requests with files, which jsdom cannot send, are answered here instead of by the server. */
-function uploads(reply: (upload: Upload) => object) {
+function uploads(reply: (upload: Upload) => object | Promise<object>) {
   const sent: Upload[] = [];
   const send = globalThis.fetch;
   vi.spyOn(globalThis, "fetch").mockImplementation(async (address, init) => {
@@ -120,7 +120,7 @@ function uploads(reply: (upload: Upload) => object) {
       parts: init.body,
     };
     sent.push(upload);
-    return Response.json(reply(upload));
+    return Response.json(await reply(upload));
   });
   return sent;
 }
@@ -741,6 +741,15 @@ describe("a new banner", () => {
 });
 
 describe("the properties of a banner", () => {
+  test("show the banner in a frame that cannot lead the page elsewhere", async () => {
+    answer(BANNER_PAGE);
+    open("/banners/3");
+    expect(await screen.findByTitle("Preview of Jackets")).toHaveAttribute(
+      "sandbox",
+      "allow-scripts allow-popups allow-popups-to-escape-sandbox",
+    );
+  });
+
   test("take the size of a new image, and the preview follows what is saved", async () => {
     answer({ ...BANNER_PAGE, "GET /banners/3": banner({ is_insecure: true }) });
     const sent = uploads(() => banner());
@@ -764,6 +773,34 @@ describe("the properties of a banner", () => {
     expect(sent.map(({ method, path }) => `${method} ${path}`)).toEqual(["PUT /banners/3"]);
     expect(sent[0]?.form).toEqual(form({ width: 0, height: 90 }));
     expect(sent[0]?.parts.get("file")).toHaveProperty("name", "biggest.png");
+  });
+
+  test("keep what is typed while they are saved, and send a file only once", async () => {
+    let stored = banner();
+    answer({ ...BANNER_PAGE, "GET /banners/3": () => stored });
+    let finish = () => {};
+    const sent = uploads(async () => {
+      await new Promise<void>((resolve) => (finish = resolve));
+      stored = banner({ form: form({ width: 300, height: 250 }) });
+      return stored;
+    });
+    const { user } = open("/banners/3");
+    const file = () => screen.getByLabelText<HTMLInputElement>(/^Image/, { selector: "input[type=file]" });
+    await screen.findByTitle("Preview of Jackets");
+    await user.upload(file(), new File(["png"], "bigger.png", { type: "image/png" }));
+    await user.click(screen.getByRole("button", { name: "Save changes" }));
+    await waitFor(() => expect(sent).toHaveLength(1));
+    await user.type(screen.getByRole("textbox", { name: /^Name/ }), " 2");
+    finish();
+    await saved();
+    await waitFor(() => expect(screen.getByRole("textbox", { name: "Width" })).toHaveValue("300"));
+    expect(screen.getByRole("textbox", { name: "Height" })).toHaveValue("250");
+    expect(screen.getByRole("textbox", { name: /^Name/ })).toHaveValue("Jackets 2");
+    expect(file().files).toHaveLength(0);
+    await user.click(screen.getByRole("button", { name: "Save changes" }));
+    await waitFor(() => expect(sent).toHaveLength(2));
+    expect(sent[1]?.form).toEqual(form({ name: "Jackets 2", width: 300, height: 250 }));
+    expect(sent[1]?.parts.has("file")).toBe(false);
   });
 
   test("of a video show the video, or where it comes from", async () => {

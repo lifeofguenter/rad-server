@@ -28,14 +28,21 @@ English, and importing a Revive database.
 - "Version is not" compares versions. In Revive it always matches. Versions are compared part by
   part.
 - Regular expressions have no lookaround and no backreferences.
+- Browsers and systems are named with the rules of uap-core, which npm keeps up to date. Windows is
+  known by name (XP, Vista, 7, 8.1, 10, 11), and versions before 7 compare as in Revive.
+- Chromium browsers keep the full version of themselves and of the system out of the user agent:
+  Windows 11 says it is 10, and Android 10. The asynchronous tag asks the browser for them, so rules
+  on them only see the real versions there.
 - City rules offer "is any of" and "is none of". IP rules also take networks and IPv6.
 - A banner whose rules cannot be read, or refer to a rule set that is missing, is not shown.
 
 ## Tags
 
-- Click links are signed. Links to an ad that has stopped answer 404. Links in emails are not signed,
-  as the tag never changes, and only lead to the ad's own destination. What the page adds may fill in
-  the rest of that address, but not its host.
+- Click links are signed, and a wrong signature is refused, whatever the validity of links. Links to
+  an ad that has stopped answer 404. Links in emails and image tags are not signed, as the tag never
+  changes: they only count for a zone that has the ad, and only lead to the ad's own destination.
+- Destinations may contain values of the page, which Revive leaves out. These may fill in the rest of
+  an address, but not decide whose it is.
 - Links of image tags name their zone, so they work without cookies if the zone has one ad.
 - The script of asynchronous tags is apart from the code of a zone, as a page needs it only once. It
   fills all zones with one request.
@@ -55,11 +62,19 @@ English, and importing a Revive database.
 - Impressions, clicks, conversions and revenue stay with the campaign that got them, also when a banner
   is moved or deleted later. In Revive they move along or are lost, and the campaign delivers them
   again.
-- A new price is for what comes after it. Events that arrive late get the price of their hour.
+- A new price is for every interval that maintenance has not completed yet, as in Revive. Completed
+  intervals keep theirs, also for events that arrive late.
+- The length of the operation interval can be set in the admin until something has been counted.
+  After that it is fixed, as statistics, forecasts and the shares of a fixed price depend on it.
+  Revive has it only in its configuration file.
+- Statistics show a conversion on the day of the interval it is counted in, as the rest of its row.
+  In timezones that are half an hour off the intervals this can be the day before its time.
 - Conversions in the same second as their click or view count.
 - Conversions of the last minute wait for the next maintenance, as their values may still arrive.
 - Basket values and numbers of items above 10 billion are ignored.
-- A request with several fallback zones and no ad counts as one blank request.
+- A request with several fallback zones counts once: for the zone that delivers, or as one blank
+  request of the first zone. Revive counts a blank request of the first zone for each alternative
+  that has no ad.
 - Each kind of entry has a cookie of its own. Together they stay below the size that proxies accept.
   The oldest entries go first.
 - Safari sends no cookies to other websites, so conversions cannot be attributed there. This is the

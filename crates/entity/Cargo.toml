@@ -9,7 +9,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
-reoxide-core = { version = "0.1.0", path = "../core" }
+reoxide-core = { path = "../core" }
 sea-orm = { version = "2.0.4", default-features = false, features = ["macros", "with-chrono", "with-json", "with-rust_decimal", "with-uuid"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"

@@ -1,7 +1,8 @@
 import { QueryClientProvider } from "@tanstack/react-query";
-import { render, screen, waitFor, within } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import { userEvent } from "@testing-library/user-event";
 import { type ReactNode, useState } from "react";
+import { createMemoryRouter, MemoryRouter, RouterProvider } from "react-router";
 import { Toaster } from "sonner";
 import { describe, expect, test, vi } from "vitest";
 
@@ -29,7 +30,9 @@ function show(ui: ReactNode) {
   const user = userEvent.setup();
   render(
     <QueryClientProvider client={createQueryClient()}>
-      <SessionProvider current={MANAGER}>{ui}</SessionProvider>
+      <SessionProvider current={MANAGER}>
+        <MemoryRouter>{ui}</MemoryRouter>
+      </SessionProvider>
       <Toaster />
     </QueryClientProvider>,
   );
@@ -238,6 +241,120 @@ describe("a form", () => {
     expect(save).toHaveBeenCalledWith({ name: "Top 2", comments: "" });
     expect(screen.getByRole("textbox", { name: "Name" })).toHaveValue("Top 2 and 3");
     expect(screen.getByRole("button", { name: "Discard changes" })).toBeVisible();
+  });
+
+  test("forgets passwords and files once they are saved, unless they were changed meanwhile", async () => {
+    let finish = () => {};
+    const values = { name: "Top", password: "", secret: "", image: null as File | null };
+    const save = vi.fn((_: typeof values) => new Promise<void>((resolve) => (finish = resolve)));
+    const user = show(
+      <ApiForm values={values} save={save}>
+        <TextRow name="name" label="Name" />
+        <TextRow name="password" label="Password" type="password" />
+        <TextRow name="secret" label="Secret" type="password" />
+        <FileRow name="image" label="Image" accept="image/png" />
+      </ApiForm>,
+    );
+    const image = new File(["png"], "logo.png", { type: "image/png" });
+    await user.type(screen.getByLabelText("Password"), "old");
+    await user.type(screen.getByLabelText("Secret"), "key");
+    await user.upload(screen.getByLabelText("Image"), image);
+    await user.click(screen.getByRole("button", { name: "Save changes" }));
+    await waitFor(() => expect(save).toHaveBeenCalledOnce());
+    await user.type(screen.getByLabelText("Secret"), " 2");
+    finish();
+    expect(await screen.findByText("Saved")).toBeVisible();
+    expect(save).toHaveBeenCalledWith({ ...values, password: "old", secret: "key", image });
+    expect(screen.getByLabelText("Password")).toHaveValue("");
+    expect(screen.getByLabelText("Secret")).toHaveValue("key 2");
+    expect(screen.getByLabelText<HTMLInputElement>("Image").files).toHaveLength(0);
+    await user.click(screen.getByRole("button", { name: "Save changes" }));
+    await waitFor(() => expect(save).toHaveBeenCalledTimes(2));
+    finish();
+    await waitFor(() => expect(save).toHaveBeenLastCalledWith({ ...values, secret: "key 2" }));
+  });
+
+  test("takes over what was changed elsewhere, but keeps what was changed here", async () => {
+    let zone = { name: "Top", width: 468, limits: { weight: 1 }, hosts: ["ads.example"] };
+    answer({ "GET /zones/1": () => zone });
+    function ZoneForm() {
+      const { data, refetch } = useApi<typeof zone>("/zones/1");
+      if (!data) return null;
+      return (
+        <>
+          <Button onClick={() => void refetch()}>Load again</Button>
+          <ApiForm values={data} save={() => Promise.resolve()}>
+            <TextRow name="name" label="Name" />
+            <NumberRow name="width" label="Width" />
+            <NumberRow name="limits.weight" label="Weight" />
+            <LinesRow name="hosts" label="Hosts" />
+          </ApiForm>
+        </>
+      );
+    }
+    const user = show(<ZoneForm />);
+    await user.type(await screen.findByRole("textbox", { name: "Name" }), " 2");
+    await user.type(screen.getByRole("textbox", { name: "Weight" }), "0");
+    await user.type(screen.getByRole("textbox", { name: "Hosts" }), "{Enter}news.example");
+    zone = { ...zone, name: "Top", width: 300 };
+    await user.click(screen.getByRole("button", { name: "Load again" }));
+    await waitFor(() => expect(screen.getByRole("textbox", { name: "Width" })).toHaveValue("300"));
+    expect(screen.getByRole("textbox", { name: "Name" })).toHaveValue("Top 2");
+    expect(screen.getByRole("textbox", { name: "Weight" })).toHaveValue("10");
+    expect(screen.getByRole("textbox", { name: "Hosts" })).toHaveValue("ads.example\nnews.example");
+  });
+
+  test("shows the error page when the save goes wrong in another way than the server answers", async () => {
+    const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+    const bug = new TypeError("Cannot read the form");
+    const form = (
+      <ApiForm values={{ name: "Top" }} save={() => Promise.reject(bug)}>
+        <TextRow name="name" label="Name" />
+      </ApiForm>
+    );
+    const broken = <p>This page could not be shown</p>;
+    const router = createMemoryRouter([{ path: "/", element: form, errorElement: broken }]);
+    const user = userEvent.setup();
+    render(
+      <QueryClientProvider client={createQueryClient()}>
+        <RouterProvider router={router} />
+      </QueryClientProvider>,
+    );
+    await user.click(screen.getByRole("button", { name: "Save changes" }));
+    expect(await screen.findByText("This page could not be shown")).toBeVisible();
+    expect(logged.mock.calls.flat(), "the error is logged").toContain(bug);
+  });
+
+  test("goes on after a save only from where it was saved, while it is shown", async () => {
+    let finish = () => {};
+    const save = vi.fn(() => new Promise<void>((resolve) => (finish = resolve)));
+    const onSaved = vi.fn();
+    const form = (
+      <ApiForm values={{ name: "Top" }} save={save} onSaved={onSaved}>
+        <TextRow name="name" label="Name" />
+      </ApiForm>
+    );
+    const router = createMemoryRouter([{ path: "/zones/:id", element: form }], { initialEntries: ["/zones/1"] });
+    const user = userEvent.setup();
+    render(
+      <QueryClientProvider client={createQueryClient()}>
+        <RouterProvider router={router} />
+        <Toaster />
+      </QueryClientProvider>,
+    );
+    const button = screen.getByRole("button", { name: "Save changes" });
+    await user.click(button);
+    await waitFor(() => expect(save).toHaveBeenCalledOnce());
+    // Another zone, on a page of the same kind.
+    await act(() => router.navigate("/zones/2"));
+    finish();
+    expect(await screen.findByText("Saved")).toBeVisible();
+    await waitFor(() => expect(button).not.toHaveAttribute("aria-busy"));
+    expect(onSaved).not.toHaveBeenCalled();
+    await user.click(button);
+    await waitFor(() => expect(save).toHaveBeenCalledTimes(2));
+    finish();
+    await waitFor(() => expect(onSaved).toHaveBeenCalledOnce());
   });
 
   test("that cannot be changed has nothing to save", () => {

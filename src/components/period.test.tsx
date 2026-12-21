@@ -134,6 +134,27 @@ describe("the period of a page", () => {
     expect(period.getByRole("button", { name: "30 Nov to 5 Dec 2026" })).toBeVisible();
   });
 
+  test("never ends before it begins, as the other end follows", async () => {
+    const sent = answer({ "GET /session": MANAGER, "GET /statistics": ALPINE });
+    const { user, router } = open("/statistics?period=specific&from=2026-11-10&to=2026-11-15");
+    await screen.findByRole("link", { name: "Alpine Outfitters" });
+    const period = within(screen.getByRole("group", { name: "Period" }));
+    await user.click(period.getByRole("button", { name: "10 to 15 Nov 2026" }));
+    const [from, to] = ["From", "To"].map((name) => screen.getByRole("textbox", { name }) as HTMLInputElement);
+
+    await user.clear(to!);
+    await user.type(to!, "2026-11-05");
+    await waitFor(() => expect(daysAsked(sent)).toBe(asked("2026-11-05", "2026-11-05")));
+    expect(address(router)).toEqual({ period: "specific", from: "2026-11-05", to: "2026-11-05" });
+    expect(from).toHaveValue("2026-11-05");
+    expect(period.getByRole("button", { name: "5 Nov 2026" })).toBeVisible();
+
+    await user.clear(from!);
+    await user.type(from!, "2026-11-20");
+    await waitFor(() => expect(daysAsked(sent)).toBe(asked("2026-11-20", "2026-11-20")));
+    expect(to).toHaveValue("2026-11-20");
+  });
+
   test("without one in the address is the one chosen last", async () => {
     const sent = answer({ "GET /session": MANAGER, "GET /statistics": { ...ALPINE, columns: [], rows: [] } });
     const { user, router } = open("/statistics/history");

@@ -34,7 +34,8 @@ Licensed GPL-3.0; Revive is GPL-2.0-or-later, which permits this.
 
 ## Commands
 
-Tests start Postgres, Redis and S3 storage in Docker by themselves, and Mailpit with SpamAssassin for
+Run `npm ci` before cargo: the server's build reads uap-core's rules for browsers and systems from
+`node_modules`. Tests start Postgres, Redis and S3 storage in Docker by themselves, and Mailpit with SpamAssassin for
 `crates/server/tests/emails.rs`, which checks every kind of email.
 
 ```sh
@@ -59,7 +60,7 @@ release build embeds it.
 `compose.yaml` runs everything locally from the `Dockerfile`, with a sample page
 (`crates/server/src/sample.rs`). `.github/workflows/ci.yml` runs the same tests for `main`, pull requests
 and tags. It compiles the server once: the browser tests, the image and a release all use that file, so
-never compile it again in another job. A tag such as `v0.1.0` that matches `Cargo.toml` is also released.
+never compile it again in another job. A tag such as `v0.1.0` is also released, with the version of the tag (`REOXIDE_VERSION`); `Cargo.toml` keeps `0.0.0`.
 
 ## Architecture
 

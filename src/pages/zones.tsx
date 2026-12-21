@@ -49,7 +49,7 @@ import { Card, Empty, Notice } from "@/components/ui/card";
 import { Combobox } from "@/components/ui/combobox";
 import { Filter, Select } from "@/components/ui/controls";
 import { Dialog, DialogButtons, Menu, MenuItem, MenuLine, MenuLink, RowMenu } from "@/components/ui/overlay";
-import { api, ApiError, useApi, useChange, withQuery } from "@/lib/api";
+import { api, ApiError, useApi, useChange, useCrash, withQuery } from "@/lib/api";
 import { isVideo } from "@/lib/banner-form";
 import { formatDateTime, formatPercent, formatSize } from "@/lib/format";
 import { BANNER_KINDS, options, ZONE_KINDS } from "@/lib/labels";
@@ -67,13 +67,14 @@ const hasSize = (kind: ZoneForm["kind"]) => !["text", "video_inline", "video_ove
 /** Says how many campaigns still need the zones before deleting them. */
 function useRemoveZones(onRemoved?: () => void) {
   const remove = useRemove("zone", onRemoved);
+  const crash = useCrash();
   return async (ids: number[], name?: string) => {
     let campaigns = 0;
     try {
       const load = (id: number) => api.get<ZoneUsage>(`/zones/${id}/usage`).catch(unlessGone);
       for (const usage of await Promise.all(ids.map(load))) campaigns += usage?.campaigns ?? 0;
     } catch (error) {
-      if (!(error instanceof ApiError)) throw error;
+      if (!(error instanceof ApiError)) return crash(error);
       toast.error(error.message);
       return;
     }
@@ -784,7 +785,8 @@ export function ZoneProbability() {
   const markers = (banner: ProbableBanner): ReactNode => (
     <div className="flex gap-3">
       {banner.has_rules && <Limit to={`/banners/${banner.id}/rules`}>Rules</Limit>}
-      {banner.has_caps && <Limit to={`/banners/${banner.id}/advanced`}>Caps</Limit>}
+      {banner.banner_caps && <Limit to={`/banners/${banner.id}/rules`}>Caps</Limit>}
+      {banner.campaign_caps && <Limit to={`/campaigns/${banner.campaign_id}`}>Campaign caps</Limit>}
     </div>
   );
   return (

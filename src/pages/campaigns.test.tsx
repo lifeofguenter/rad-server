@@ -1,4 +1,4 @@
-import { screen, waitFor, within } from "@testing-library/react";
+import { act, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, test } from "vitest";
 
 import type { AdvertiserItem } from "@/api/types/AdvertiserItem";
@@ -104,6 +104,7 @@ const names = () =>
 
 /** What was sent last with this method. */
 const last = (sent: ReturnType<typeof answer>, method: string) => sent.findLast((call) => call.method === method)?.body;
+
 
 describe("campaigns", () => {
   test("are sorted by each column, and say what belongs to them", async () => {
@@ -310,6 +311,30 @@ describe("a new campaign", () => {
       session_cap: 0,
       block_seconds: 0,
     });
+  });
+
+  test("that is added after somebody has gone elsewhere leaves them there", async () => {
+    let finish = () => {};
+    const sent = answer({
+      "GET /session": MANAGER,
+      "GET /advertisers": ADVERTISERS,
+      "GET /campaigns": [COFFEE],
+      "POST /campaigns": () => new Promise((resolve) => (finish = () => resolve({ id: 9 }))),
+    });
+    const { user, router, client } = open("/campaigns/new");
+    await user.type(await screen.findByRole("textbox", { name: /^Name/ }), "Nordic coffee");
+    await user.click(screen.getByRole("button", { name: "Advertiser" }));
+    await user.click(await screen.findByRole("option", { name: "Beach Wear" }));
+    await user.click(screen.getByRole("button", { name: "Add campaign" }));
+    await waitFor(() => expect(last(sent, "POST")).toBeDefined());
+    await act(() => router.navigate("/me"));
+    expect(await screen.findByRole("textbox", { name: "Full name" })).toBeVisible();
+    finish();
+    expect(await screen.findByText("Saved")).toBeVisible();
+    // Everything has been loaded again, which is when it would go on.
+    await waitFor(() => expect(client.isFetching()).toBe(0));
+    expect(router.state.navigation.state).toBe("idle");
+    expect(router.state.location.pathname).toBe("/me");
   });
 
   test("of an advertiser can override all others, by weight", async () => {
@@ -521,6 +546,27 @@ describe("a campaign", () => {
       ["POST", "/campaigns/7/copies", {}],
       ["DELETE", "/campaigns/7", ""],
     ]);
+  });
+
+  test("that is duplicated after somebody has gone to another one leaves them there", async () => {
+    let finish = () => {};
+    const sent = answer({
+      ...PAGE,
+      "GET /campaigns/8": SUMMER,
+      "POST /campaigns/7/copies": () => new Promise((resolve) => (finish = () => resolve({ id: 9 }))),
+    });
+    const { user, router, client } = open("/campaigns/7");
+    await screen.findByRole("heading", { level: 1, name: "Winter jackets" });
+    await user.click(screen.getByRole("button", { name: "Actions" }));
+    await user.click(await screen.findByRole("menuitem", { name: "Duplicate" }));
+    await waitFor(() => expect(last(sent, "POST")).toBeDefined());
+    await act(() => router.navigate("/campaigns/8"));
+    expect(await screen.findByRole("heading", { level: 1, name: "Summer shirts" })).toBeVisible();
+    finish();
+    // Done, including what follows it.
+    await waitFor(() => expect(client.getMutationCache().findAll({ status: "success" })).toHaveLength(1));
+    expect(router.state.navigation.state).toBe("idle");
+    expect(router.state.location.pathname).toBe("/campaigns/8");
   });
 
   test("cannot be deleted without the permission, and links no trackers without conversions", async () => {

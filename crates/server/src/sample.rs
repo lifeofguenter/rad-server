@@ -87,14 +87,14 @@ pub async fn create(app: &App) -> anyhow::Result<i64> {
     };
     let advertiser = advertiser::ActiveModel {
         manager_id: Set(manager.id),
-        account_id: Set(accounts::create_account(&db, AccountKind::Advertiser, "Sample").await?),
+        account_id: Set(accounts::create_account(&db, AccountKind::Advertiser, "Sample").await?.id),
         name: Set("Sample advertiser".into()),
         ..Default::default()
     };
     let advertiser = advertiser.insert(&db).await?;
     let website = website::ActiveModel {
         manager_id: Set(manager.id),
-        account_id: Set(accounts::create_account(&db, AccountKind::Website, "Sample").await?),
+        account_id: Set(accounts::create_account(&db, AccountKind::Website, "Sample").await?.id),
         name: Set("Sample website".into()),
         url: Set("http://localhost".into()),
         ..Default::default()
@@ -140,17 +140,13 @@ pub async fn create(app: &App) -> anyhow::Result<i64> {
             ..Default::default()
         };
         let banner = banner.insert(&db).await?;
-        links::relink_banner(&db, &banner).await.map_err(failed)?;
+        links::relink_banner(&db, &banner).await?;
     }
     let row = setting::ActiveModel { name: Set(NAME.into()), value: Set(website.id.into()) };
     row.insert(&db).await?;
     db.commit().await?;
     app.publish_change().await;
     Ok(website.id)
-}
-
-fn failed(error: Error) -> anyhow::Error {
-    anyhow::anyhow!("{error:?}")
 }
 
 pub fn router(app: Arc<App>, website: i64) -> Router {

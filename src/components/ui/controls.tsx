@@ -83,20 +83,26 @@ export function Filter({ label, className, children }: { label: string; classNam
   );
 }
 
-type NumberProps = Omit<ComponentProps<"input">, "value" | "onChange" | "type" | "min" | "max"> & {
+export type NumberProps<Empty extends number | null> = Omit<
+  ComponentProps<"input">,
+  "value" | "onChange" | "type" | "min" | "max"
+> & {
   value: number | null;
-  onChange: (value: number | null) => void;
+  /** What an empty box stands for, so the only value besides numbers that it gives. */
+  empty: Empty;
+  onChange: (value: number | Empty) => void;
   min?: number;
   max?: number;
   decimals?: number;
-  /** What an empty box stands for. */
-  empty?: number | null;
 };
 
-/** Reads what people type or paste for a number: "1,000", " 12 ", "3.5" or "3,5". */
-export function parseNumber(text: string, decimals: number): number | null {
+/**
+ * Reads what people type or paste for a number: "1,000", " 12 ", "3.5" or "3,5". Without
+ * `grouped`, no number reaches a thousand, so "13,405" is 13.405.
+ */
+export function parseNumber(text: string, decimals: number, grouped = true): number | null {
   const typed = text.replace(/[\s_']/g, "");
-  const isGrouped = /^-?[1-9]\d{0,2}(,\d{3})+(\.\d*)?$/.test(typed);
+  const isGrouped = grouped && /^-?[1-9]\d{0,2}(,\d{3})+(\.\d*)?$/.test(typed);
   const isDecimal = /^-?\d*,\d*$/.test(typed);
   const digits = isGrouped ? typed.replaceAll(",", "") : isDecimal ? typed.replace(",", ".") : typed;
   if (!/^-?(\d+\.?\d*|\.\d+)$/.test(digits)) return null;
@@ -105,14 +111,16 @@ export function parseNumber(text: string, decimals: number): number | null {
 }
 
 /** A text box for numbers. Nothing that cannot be read ever reaches the form. */
-export function NumberInput(props: NumberProps) {
-  const { value, onChange, min, max, decimals = 0, empty = null, className, onBlur, ...rest } = props;
+export function NumberInput<Empty extends number | null>(props: NumberProps<Empty>) {
+  const { value, onChange, min, max, decimals = 0, empty, className, onBlur, ...rest } = props;
   const [text, setText] = useState(value === null ? "" : String(value));
   const [last, setLast] = useState(value);
+  const grouped = Math.max(-(min ?? -Infinity), max ?? Infinity) >= 1000;
+  const parse = (text: string) => parseNumber(text, decimals, grouped);
   if (last !== value) {
     setLast(value);
     // Only what came from somewhere else replaces the text, so that "1." can become "1.5".
-    const typed = text.trim() === "" ? empty : parseNumber(text, decimals);
+    const typed = text.trim() === "" ? empty : parse(text);
     if (typed !== value) setText(String(value ?? ""));
   }
   const clamp = (number: number) => Math.min(max ?? number, Math.max(min ?? number, number));
@@ -125,7 +133,7 @@ export function NumberInput(props: NumberProps) {
       className={cn("w-32 text-end tabular-nums", className)}
       onChange={(event) => {
         setText(event.target.value);
-        const number = parseNumber(event.target.value, decimals);
+        const number = parse(event.target.value);
         if (number !== null) onChange(clamp(number));
         else if (event.target.value.trim() === "") onChange(empty);
       }}

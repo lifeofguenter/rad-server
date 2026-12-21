@@ -43,7 +43,8 @@ describe("asking before something is done", () => {
     const button = screen.getByRole("button", { name: "Delete zone" });
     await user.click(button);
     const dialog = await screen.findByRole("alertdialog", { name: "Delete zone?" });
-    expect(dialog).toHaveTextContent("Campaigns that have not ended and are linked: 2");
+    // Read out together with the title.
+    expect(dialog).toHaveAccessibleDescription("Campaigns that have not ended and are linked: 2");
     await user.click(within(dialog).getByRole("button", { name: "Delete" }));
     await waitFor(() => expect(answer()).toHaveTextContent("yes"));
     await waitFor(() => expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument());
@@ -64,6 +65,7 @@ describe("asking before something is done", () => {
     );
     await user.click(screen.getByRole("button", { name: "Delete zone" }));
     const dialog = await screen.findByRole("alertdialog", { name: "Delete zone?" });
+    expect(dialog).not.toHaveAttribute("aria-describedby");
     expect(within(dialog).getAllByRole("button").map(({ textContent }) => textContent)).toEqual(["Cancel", "Delete"]);
     await user.keyboard("{Escape}");
     await waitFor(() => expect(answer()).toHaveTextContent("no"));

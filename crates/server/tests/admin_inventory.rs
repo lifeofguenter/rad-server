@@ -289,6 +289,8 @@ fn uploads_reach_the_viewer() {
         let preview = client.http.get(preview).send().await.unwrap();
         let policy = preview.headers()["content-security-policy"].to_str().unwrap().to_owned();
         assert!(policy.contains("sandbox") && !policy.contains("allow-same-origin"), "{policy}");
+        // Its links open a window of their own, so nothing in it needs to replace the admin.
+        assert!(!policy.contains("allow-top-navigation"), "{policy}");
         let preview = preview.text().await.unwrap();
         assert!(preview.contains("/index.html") && !preview.contains("/d/view"), "{preview}");
 

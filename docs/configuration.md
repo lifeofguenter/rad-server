@@ -32,7 +32,8 @@ As long as there is none, the server logs a link when it starts. It opens the se
 works for a day, and only until there is an administrator. Restart the server for a new one.
 
 To do it without a browser, run `reoxide-server create-admin --username admin --email admin@example.com`.
-It prints a random password, unless `ADMIN_PASSWORD` is set.
+It asks for the password twice, unless `ADMIN_PASSWORD` is set. It never prints one, as logs may keep
+what a program writes.
 
 ## Logging in
 
@@ -88,3 +89,15 @@ limits per viewer and conversions depend on them.
 
 Set `TRUSTED_PROXIES` to the addresses of the proxy. Otherwise every viewer seems to have the address
 of the proxy, and rules about places and IP addresses match everybody or nobody.
+
+## Stopping
+
+On `SIGTERM` the server stops taking requests and gives open ones 5 seconds. Then it stores the
+events it still holds: in Redis, or, if Redis does not answer within 2 seconds, straight in Postgres.
+Allow at least 10 seconds before the server is killed (`terminationGracePeriodSeconds`,
+`stop_grace_period`). If Redis stored a batch but its answer did not arrive in time, that batch is
+counted twice.
+
+`/health` waits at most a second for each database, and a request waits at most 5 seconds for a
+connection to Postgres. With reverse lookups on, a request from a new address waits at most 5
+seconds for its host name.

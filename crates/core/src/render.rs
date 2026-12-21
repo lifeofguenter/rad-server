@@ -181,8 +181,8 @@ impl Renderer<'_> {
     }
 
     /// Where a click leads if its URL does not say so itself.
-    pub fn destination(&self, ad: &Ad, placement: &Placement) -> String {
-        Values { renderer: self, ad, placement, log_url: "" }.resolve(&ad.click_url)
+    pub fn destination(&self, ad: &Ad, placement: &Placement) -> Option<String> {
+        Values { renderer: self, ad, placement, log_url: "" }.fill_in(&ad.click_url)
     }
 
     /// Beacon for a request that showed no ad.
@@ -201,11 +201,11 @@ fn beacon(log_url: &str, random: &str) -> String {
     )
 }
 
-/// The impression counts once the frame has loaded.
+/// The impression counts once the frame has loaded the first time.
 fn html5_frame(url: &str, ad: &Ad, count: bool) -> String {
     let script = if count {
-        "<script>document.getElementById('h5-{random}').onload = function () {\
-         new Image().src = '{logurl}'; };</script>"
+        "<script>document.getElementById('h5-{random}').onload = function () { \
+         this.onload = null; new Image().src = '{logurl}'; };</script>"
     } else {
         ""
     };
@@ -341,13 +341,35 @@ impl Values<'_> {
         self.expand(destination, Escaping::Url)
     }
 
+    /// Replaces the macros of a destination, if what the page asked for fills in the rest of the
+    /// address and does not decide whose it is. Otherwise the server would lead anywhere, with its
+    /// own signature. Revive puts no values of the page into destinations at all.
+    fn fill_in(&self, destination: &str) -> Option<String> {
+        let nothing = HashMap::new();
+        let blank = Placement {
+            source: "",
+            page_url: "",
+            referrer: "",
+            params: &nothing,
+            ..*self.placement
+        };
+        let fixed = Values { placement: &blank, ..*self }.resolve(destination);
+        let url = self.resolve(destination);
+        let owner = |address: &str| {
+            let url = url::Url::parse(address).ok().filter(|url| !url.cannot_be_a_base())?;
+            Some(url[..url::Position::BeforePath].to_owned())
+        };
+        (url == fixed || owner(&url).is_some_and(|it| Some(it) == owner(&fixed))).then_some(url)
+    }
+
     /// URL that counts a click and redirects. It only carries a destination if the server could
-    /// not look it up by itself: one given in the HTML, or one with macros.
+    /// not look it up by itself: one given in the HTML, or one with macros. One that the page
+    /// chose leads to that of the ad instead.
     fn click_url(&self, custom: Option<&str>) -> String {
         let placement = self.placement;
         let destination = match custom {
-            Some(url) => Some(self.resolve(url)),
-            None if self.ad.click_url.contains('{') => Some(self.resolve(&self.ad.click_url)),
+            Some(url) => self.fill_in(url),
+            None if self.ad.click_url.contains('{') => self.fill_in(&self.ad.click_url),
             None => None,
         };
         let destination = destination.as_deref();
@@ -382,9 +404,10 @@ impl Values<'_> {
 }
 
 /// Whether an address from the request may stand in front of ours. `{clickurl}` is written as it
-/// is, so nothing in it may end an attribute or a string.
+/// is, so nothing in it may end an attribute or a string. `is_web_address` refuses control
+/// characters already.
 fn is_safe_prefix(url: &str) -> bool {
-    let is_risky = |c: char| c.is_whitespace() || c.is_control() || "'\"<>`\\".contains(c);
+    let is_risky = |c: char| c.is_whitespace() || "'\"<>`\\".contains(c);
     is_web_address(url) && !url.contains(is_risky)
 }
 
@@ -454,8 +477,17 @@ fn encode(value: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::LazyLock;
+
     use super::*;
     use crate::model::test_ad;
+
+    /// One key for all signers of a run, so that what one signs another accepts.
+    static KEY: LazyLock<[u8; 32]> = LazyLock::new(rand::random);
+
+    fn signer() -> Signer {
+        Signer::new(&*KEY)
+    }
 
     const ENDPOINTS: Endpoints =
         Endpoints { delivery: "https://ads.example/d", files: "https://ads.example/files" };
@@ -484,7 +516,7 @@ mod tests {
     }
 
     fn render(ad: &Ad, placement: &Placement) -> Rendered {
-        let signer = Signer::new(b"secret");
+        let signer = signer();
         Renderer { endpoints: ENDPOINTS, signer: &signer }.render(ad, placement, "", "")
     }
 
@@ -537,12 +569,13 @@ mod tests {
     #[test]
     fn destinations_that_refer_to_the_click_url_are_left_alone() {
         let params = HashMap::new();
-        let signer = Signer::new(b"secret");
+        let signer = signer();
         let renderer = Renderer { endpoints: ENDPOINTS, signer: &signer };
         let mut text = ad(Creative::Text);
         text.click_url = "https://shop.example/?z={zoneid}&back={clickurl_enc}".into();
         let destination = renderer.destination(&text, &placement(&params));
-        assert_eq!(destination, "https://shop.example/?z={zoneid}&back={clickurl_enc}");
+        let left_alone = "https://shop.example/?z={zoneid}&back={clickurl_enc}";
+        assert_eq!(destination.as_deref(), Some(left_alone));
     }
 
     #[test]
@@ -573,7 +606,7 @@ mod tests {
     #[test]
     fn players_and_empty_tags_get_signed_addresses() {
         let params = HashMap::new();
-        let signer = Signer::new(b"secret");
+        let signer = signer();
         let renderer = Renderer { endpoints: ENDPOINTS, signer: &signer };
         let place = Placement { log_clicks: false, ..placement(&params) };
         let claim = |purpose| Claim { purpose, ad_id: 5, zone_id: 9, issued_at: 1_800_000_000 };
@@ -616,7 +649,7 @@ mod tests {
     #[test]
     fn values_in_destinations_are_encoded() {
         let params = HashMap::new();
-        let signer = Signer::new(b"secret");
+        let signer = signer();
         let renderer = Renderer { endpoints: ENDPOINTS, signer: &signer };
         let place =
             Placement { target: "_top", referrer: "https://a.example/?b=c", ..placement(&params) };
@@ -649,7 +682,13 @@ mod tests {
         assert_eq!(render(&plain, &placement(&params)).html.matches("/d/view?").count(), 1);
 
         let html5 = ad(Creative::Html5("dir".into()));
-        assert_eq!(render(&html5, &placement(&params)).html.matches("/d/view?").count(), 1);
+        let html5 = render(&html5, &placement(&params)).html;
+        assert_eq!(html5.matches("/d/view?").count(), 1);
+        // A frame loads again when its ad goes to another page or the page moves it.
+        assert!(
+            html5.contains("onload = function () { this.onload = null; new Image()"),
+            "{html5}"
+        );
     }
 
     #[test]
@@ -710,7 +749,7 @@ mod tests {
 
     #[test]
     fn click_urls_are_signed_for_their_destination() {
-        let signer = Signer::new(b"secret");
+        let signer = signer();
         let params = HashMap::new();
         let check = |url: &str, destination: Option<&str>| {
             let query = query(url);
@@ -753,7 +792,6 @@ mod tests {
             resolve("https://shop.example/{category}/?from={source}&zone={zoneid}"),
             "https://shop.example/men/gr%C3%B6%C3%9Fe%205/?from=a/b&zone=9"
         );
-        assert_eq!(resolve("{landing}"), "https://shop.example/a?b=c&d=e");
         // In a query they are encoded if they say so. The page always is.
         assert_eq!(
             resolve("https://shop.example/?c={category_enc}&l={landing_enc}&p={pageurl}"),
@@ -763,10 +801,44 @@ mod tests {
     }
 
     #[test]
+    fn values_of_the_page_fill_in_destinations_but_do_not_choose_their_owner() {
+        let params = HashMap::from([
+            ("landing".to_owned(), "https://evil.example/".to_owned()),
+            ("host".to_owned(), "evil.example".to_owned()),
+            ("path".to_owned(), "shoes".to_owned()),
+        ]);
+        let signed = |click_url: &str, code: &str| {
+            let mut banner = ad(Creative::Html(code.into()));
+            banner.click_url = click_url.into();
+            let html = render(&banner, &placement(&params)).html;
+            let url = html.split(['\'', '"']).find(|part| part.contains("/click?")).unwrap();
+            query(&html_escape::decode_html_entities(url)).get("u").cloned()
+        };
+        let link = "<a href='{clickurl}'>";
+        let own = signed("https://shop.example/{path}/", link);
+        assert_eq!(own.as_deref(), Some("https://shop.example/shoes/"));
+        assert_eq!(signed("{landing}", link), None, "the page decides the address");
+        assert_eq!(signed("https://{host}/", link), None, "the page decides the host");
+        let link = "<a href='{clickurl}{landing}'>";
+        assert_eq!(signed("https://shop.example/", link), None, "the ad's own destination");
+        let link = "<a href='{clickurl}https://other.example/{path}'>";
+        assert_eq!(signed("", link).as_deref(), Some("https://other.example/shoes"));
+
+        let signer = signer();
+        let renderer = Renderer { endpoints: ENDPOINTS, signer: &signer };
+        let mut text = ad(Creative::Text);
+        text.click_url = "{landing}".into();
+        assert_eq!(renderer.destination(&text, &placement(&params)), None);
+        text.click_url = "https://shop.example/{path}".into();
+        let destination = renderer.destination(&text, &placement(&params));
+        assert_eq!(destination.as_deref(), Some("https://shop.example/shoes"));
+    }
+
+    #[test]
     fn values_of_the_page_cannot_leave_an_address() {
         let hostile = "x'\"><script>\r\n{zoneid} \\";
         let params = HashMap::from([("v".to_owned(), hostile.to_owned())]);
-        let signer = Signer::new(b"secret");
+        let signer = signer();
         let renderer = Renderer { endpoints: ENDPOINTS, signer: &signer };
         let text = ad(Creative::Text);
         let url = renderer.expand_url(&text, &placement(&params), "https://x.example/{v}");
@@ -776,7 +848,7 @@ mod tests {
     #[test]
     fn code_of_players_has_its_macros_replaced() {
         let params = HashMap::from([("topic".to_owned(), "<b>".to_owned())]);
-        let signer = Signer::new(b"secret");
+        let signer = signer();
         let renderer = Renderer { endpoints: ENDPOINTS, signer: &signer };
         let mut video = ad(Creative::Text);
         video.click_url = "https://shop.example/".into();
@@ -809,7 +881,7 @@ mod tests {
         ));
         assert!(click("javascript:alert(1)//").starts_with("https://ads.example/d/click?"));
         // `{clickurl}` is written as it is, so nothing in it may end an attribute.
-        for end in ["'", "\"", "<", ">", "`", "\\", " ", "\n"] {
+        for end in ["'", "\"", "<", ">", "`", "\\", " ", "\n", "\u{a0}", "\0", "\u{7f}"] {
             let hostile = format!("https://outer.example/{end}onload=alert(1)");
             assert!(click(&hostile).starts_with("https://ads.example/d/click?"), "{hostile}");
         }

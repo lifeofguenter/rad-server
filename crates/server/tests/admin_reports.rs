@@ -13,7 +13,10 @@ use reoxide_entity::{
     setting, tracker, tracker_variable, video_stat, zone,
 };
 use rust_decimal::Decimal;
-use sea_orm::{ActiveModelTrait, ActiveValue::Set, EntityTrait, IntoActiveModel, QueryOrder};
+use sea_orm::sea_query::{Alias, Table};
+use sea_orm::{
+    ActiveModelTrait, ActiveValue::Set, ConnectionTrait, EntityTrait, IntoActiveModel, QueryOrder,
+};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -261,6 +264,34 @@ impl Shop {
         value.insert(&world.db).await.unwrap();
         id
     }
+}
+
+/// India is half an hour off the intervals: one that starts at 23:30 ends on the next day.
+#[test]
+fn conversions_are_on_the_day_of_their_interval_in_every_timezone() {
+    run(async |world: World| {
+        world.postpone_maintenance().await;
+        let office = office(&world).await;
+        let client = &office.client;
+        client.put("/preferences", json!({ "timezone": "Asia/Kolkata" })).await.ok();
+        let shop = shop(&world, &office).await;
+        let time = "2026-02-01T18:40:00";
+        let id = shop.convert(&world, &office, time, ConversionStatus::Pending, true).await;
+        let days = async || {
+            let path = "/statistics?by=day&from=2026-02-01&to=2026-02-02";
+            let answer = client.get(path).await.ok();
+            let rows = answer["rows"].as_array().unwrap().iter().map(|row| {
+                let number = |name: &str| row[name].as_f64().unwrap();
+                let key = row["key"].as_str().unwrap().to_owned();
+                (key, number("conversions"), number("pending_conversions"))
+            });
+            rows.filter(|(_, counted, pending)| counted + pending > 0.0).collect::<Vec<_>>()
+        };
+        assert_eq!(days().await, [("2026-02-01".to_owned(), 0.0, 1.0)]);
+        client.put("/conversions/status", json!([{ "id": id, "status": "approved" }])).await.ok();
+        assert_eq!(days().await, [("2026-02-01".to_owned(), 1.0, 0.0)], "it stays on its day");
+        office.server.stop(&world).await;
+    });
 }
 
 #[test]
@@ -1634,6 +1665,33 @@ fn preferences_show_the_timezone_of_the_browser_until_one_is_chosen() {
 }
 
 #[test]
+fn settings_are_kept_when_they_cannot_be_used_at_once() {
+    run(async |world: World| {
+        let admin = world.account(AccountKind::Admin, "Administrator").await;
+        world.user(admin, "root", &[]).await;
+        let server = world.serve().await;
+        let root = Client::login(&server, "root").await;
+        // The database fails after they are saved: here for what delivery reads besides them.
+        let rename = async |from: &str, to: &str| {
+            let rename = Table::rename().table(Alias::new(from), Alias::new(to)).to_owned();
+            world.db.execute(&rename).await.unwrap();
+        };
+        rename("banner_zones", "away").await;
+        let change = json!({ "interface": { "application_name": "Adverts" } });
+        let saved = root.put("/settings", change).await.ok();
+        rename("away", "banner_zones").await;
+        assert_eq!(saved["settings"]["interface"]["application_name"], "Adverts");
+        assert!(common::LOG.lock().contains("new settings are used with the next change"));
+        let shown = eventually(async || {
+            let shown = root.get("/session").await.ok();
+            (shown["features"]["name"] == "Adverts").then_some(shown)
+        });
+        shown.await;
+        server.stop(&world).await;
+    });
+}
+
+#[test]
 fn settings_are_changed_by_group() {
     run(async |world: World| {
         let office = office(&world).await;
@@ -1647,6 +1705,22 @@ fn settings_are_changed_by_group() {
         root.put("/settings", json!({ "priority": { "interval_minutes": 30 } })).await.ok();
         let shown = root.get("/settings").await.ok();
         assert_eq!(shown["settings"]["priority"]["interval_minutes"], 30);
+
+        // Statistics, forecasts and prices go by the length that their rows were counted in.
+        let row = ad_stat::ActiveModel {
+            interval_start: Set("2026-12-16T09:30:00Z".parse().unwrap()),
+            campaign_id: Set(1),
+            banner_id: Set(1),
+            zone_id: Set(1),
+            impressions: Set(1),
+            ..Default::default()
+        };
+        ad_stat::Entity::insert(row).exec_without_returning(&world.db).await.unwrap();
+        let change = json!({ "priority": { "interval_minutes": 15, "ratio_days": 2 } });
+        let problem = root.put("/settings", change).await.fails(422);
+        assert_eq!(problem["fields"]["interval_minutes"], "Fixed once something is counted");
+        let same = json!({ "priority": { "interval_minutes": 30, "ratio_days": 2 } });
+        root.put("/settings", same).await.ok();
         office.server.stop(&world).await;
     });
 }

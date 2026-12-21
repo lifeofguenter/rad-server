@@ -3,8 +3,8 @@
 use reoxide_entity as entity;
 use reoxide_migration::{Migrator, MigratorTrait};
 use sea_orm_migration::sea_orm::{
-    ColumnTrait, ConnectionTrait, Database, DatabaseConnection, EntityTrait, QueryFilter,
-    QueryOrder,
+    ColumnTrait, ConnectionTrait, Database, DatabaseConnection, DbBackend, EntityTrait,
+    QueryFilter, QueryOrder, Statement, TransactionTrait,
 };
 use testcontainers_modules::postgres::Postgres;
 use testcontainers_modules::testcontainers::{ContainerAsync, ImageExt, runners::AsyncRunner};
@@ -142,4 +142,19 @@ async fn a_new_installation_has_no_manager_before_its_administrator() {
     let (_container, db) = database().await;
     Migrator::up(&db, None).await.unwrap();
     assert!(accounts(&db).await.is_empty());
+}
+
+#[tokio::test]
+async fn maintenance_closes_open_priorities_without_reading_the_others() {
+    let (_container, db) = database().await;
+    Migrator::up(&db, None).await.unwrap();
+    let db = db.begin().await.unwrap();
+    // Neither has a query builder. Without the setting, a table this small is always read whole.
+    db.execute_unprepared("SET LOCAL enable_seqscan = off").await.unwrap();
+    let explain = "EXPLAIN UPDATE priority_history SET expired_at = now() WHERE expired_at IS NULL";
+    let plan = db.query_all_raw(Statement::from_string(DbBackend::Postgres, explain)).await;
+    let plan: Vec<String> =
+        plan.unwrap().iter().map(|row| row.try_get("", "QUERY PLAN").unwrap()).collect();
+    let plan = plan.join("\n");
+    assert!(plan.contains("on ix_priority_history_open"), "{plan}");
 }

@@ -295,7 +295,7 @@ export function TrackerCampaigns() {
                     .filter(({ linked }) => linked)
                     .map(({ id, status }) => ({ id, status })),
                 }}
-                save={(form) => api.put(path ?? "", form)}
+                save={(form) => api.put(`/trackers/${tracker.id}/campaigns`, form)}
               >
                 <Card title="Linked campaigns">
                   <TrackerLinks all={campaigns} kind="campaign" empty="No campaigns" />
@@ -414,7 +414,6 @@ export function TrackerVariablesPage() {
   const query = useTracker();
   const path = query.data ? `/trackers/${query.data.id}/variables` : null;
   const variables = useApi<TrackerVariables>(path);
-  const [saves, setSaves] = useState(0);
   return (
     <Loaded isPage query={query}>
       {(tracker) => (
@@ -423,8 +422,7 @@ export function TrackerVariablesPage() {
           <Loaded query={variables}>
             {({ variable_method, variables }) => (
               <ApiForm<VariableValues, unknown>
-                // New variables have ids once they are saved.
-                key={`${tracker.id} ${saves}`}
+                key={tracker.id}
                 values={{
                   variable_method,
                   variables: variables.map((row) => ({ ...row, purpose: row.purpose ?? "" })),
@@ -434,9 +432,8 @@ export function TrackerVariablesPage() {
                     variable_method,
                     variables: variables.map((row) => ({ ...row, purpose: row.purpose || null })),
                   };
-                  return api.put(path ?? "", sent);
+                  return api.put(`/trackers/${tracker.id}/variables`, sent);
                 }}
-                onSaved={() => setSaves(saves + 1)}
               >
                 <VariableFields />
               </ApiForm>
@@ -517,7 +514,7 @@ export function TrackerCodes() {
           <TrackerHead tracker={tracker} />
           <Loaded query={codes}>
             {(codes) => (
-              <ApiForm key={tracker.id} values={codes} save={(form) => api.put(path ?? "", form)}>
+              <ApiForm key={tracker.id} values={codes} save={(form) => api.put(`/trackers/${tracker.id}/codes`, form)}>
                 <CodeFields />
               </ApiForm>
             )}

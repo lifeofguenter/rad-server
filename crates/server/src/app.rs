@@ -11,6 +11,7 @@ use reoxide_core::signing::Signer;
 use sea_orm::{ConnectOptions, Database, DatabaseConnection};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::AbortOnDropHandle;
 
 use crate::admin::factors::Passkeys;
 use crate::catalog::{self, Snapshot};
@@ -29,6 +30,9 @@ const VERSION: &str = "{reoxide}:version";
 const CHECK_INTERVAL: Duration = Duration::from_secs(1);
 /// Reload now and then even without a known change.
 const CHECKS_PER_RELOAD: u32 = 300;
+/// How long a query waits for a connection, including making one: Postgres answers in
+/// milliseconds when it can. Without a limit, sqlx waits half a minute.
+const DATABASE_PATIENCE: Duration = Duration::from_secs(5);
 
 pub struct App {
     pub options: Options,
@@ -56,7 +60,7 @@ impl App {
     pub async fn start(options: Options) -> anyhow::Result<(Arc<Self>, JoinHandle<()>)> {
         options.check()?;
         let mut database = ConnectOptions::new(&options.database_url);
-        database.sqlx_logging(false).max_connections(20);
+        database.sqlx_logging(false).max_connections(20).acquire_timeout(DATABASE_PATIENCE);
         let db = Database::connect(database).await?;
         let redis = redis::Client::open(options.redis_url.as_str())?;
         let config = redis::aio::ConnectionManagerConfig::new()
@@ -66,6 +70,7 @@ impl App {
         let (counter, task) = Counter::start(redis.clone(), db.clone());
         // Before the data, or a change in between would go unnoticed.
         let first_version = redis.clone().get(VERSION).await?;
+        crate::delivery::client::prepare();
         let app = Self {
             first_version,
             snapshot: ArcSwap::from_pointee(catalog::load(&db).await?),
@@ -147,16 +152,49 @@ impl App {
         let mut redis = self.redis.clone();
         let mut loaded = self.first_version;
         let mut checks = 0;
+        // Reading a GeoIP database from the bucket can take minutes. Changes, such as a campaign
+        // that was paused, must not wait for that.
+        let mut geo: Option<AbortOnDropHandle<()>> = None;
         while stop.run_until_cancelled(tokio::time::sleep(CHECK_INTERVAL)).await.is_some() {
             checks += 1;
             let version = redis.get(VERSION).await.unwrap_or(loaded);
-            if version == loaded && checks < CHECKS_PER_RELOAD {
+            if !is_due(version, loaded, checks) {
                 continue;
             }
-            match self.reload().await {
-                Ok(()) => (loaded, checks) = (version, 0),
-                Err(error) => tracing::error!(%error, "changes cannot be loaded"),
+            let snapshot = match catalog::load(&self.db).await {
+                Ok(snapshot) => snapshot,
+                Err(error) => {
+                    tracing::error!(%error, "changes cannot be loaded");
+                    continue;
+                }
+            };
+            self.snapshot.store(Arc::new(snapshot));
+            (loaded, checks) = (version, 0);
+            if geo.as_ref().is_none_or(AbortOnDropHandle::is_finished) {
+                let app = self.clone();
+                geo = Some(AbortOnDropHandle::new(tokio::spawn(async move {
+                    app.refresh_geo().await;
+                })));
             }
         }
+    }
+}
+
+/// Whether the snapshot is loaded again: after a change, and now and then without a known one.
+fn is_due(version: Option<i64>, loaded: Option<i64>, checks: u32) -> bool {
+    version != loaded || checks >= CHECKS_PER_RELOAD
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_snapshot_is_loaded_after_a_change_and_every_few_minutes() {
+        assert!(!is_due(Some(3), Some(3), 1));
+        assert!(!is_due(None, None, CHECKS_PER_RELOAD - 1));
+        assert!(is_due(Some(4), Some(3), 1));
+        assert!(is_due(Some(1), None, 1));
+        assert!(is_due(Some(3), Some(3), CHECKS_PER_RELOAD));
     }
 }

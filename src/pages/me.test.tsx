@@ -41,6 +41,21 @@ describe("the own user", () => {
       path: "/me/email",
       body: { email: "maria@northern.example", current_password: "old secret" },
     });
+    expect(screen.getByLabelText(/^Current password/)).toHaveValue("");
+  });
+
+  test("forgets the passwords once they are saved", async () => {
+    const sent = answer({ "GET /session": MANAGER, "PUT /me/password": {} });
+    const { user } = open("/me/password");
+    const fields = [/^Current password/, /^New password/, /^Repeat password/];
+    await screen.findByLabelText(fields[0] as RegExp);
+    for (const [index, label] of fields.entries()) {
+      await user.type(screen.getByLabelText(label), index === 0 ? "old secret" : "a long new secret");
+    }
+    expect(await save(user, sent)).toMatchObject({
+      body: { current_password: "old secret", password: "a long new secret" },
+    });
+    for (const label of fields) expect(screen.getByLabelText(label)).toHaveValue("");
   });
 
   test("a new password is only sent if it was typed the same twice", async () => {

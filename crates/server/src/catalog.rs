@@ -114,10 +114,12 @@ pub async fn load(db: &DatabaseConnection) -> Result<Snapshot, DbErr> {
         geo_file,
         ..Snapshot::default()
     };
+    // Foreign keys keep the parents of every row and all of it is one snapshot, so each banner
+    // finds its campaign and advertiser, and each zone its website and manager.
     let mut weights = HashMap::new();
     for banner in banners {
-        let Some(campaign) = campaigns.get(&banner.campaign_id) else { continue };
-        let Some(advertiser) = advertisers.get(&campaign.advertiser_id) else { continue };
+        let campaign = &campaigns[&banner.campaign_id];
+        let advertiser = &advertisers[&campaign.advertiser_id];
         // An ad whose rules are broken must not be shown to everybody.
         let targeting = match Targeting::new(&banner.rules.0, |id| rule_sets.get(&id).cloned()) {
             Ok(targeting) => Arc::new(targeting),
@@ -158,8 +160,8 @@ pub async fn load(db: &DatabaseConnection) -> Result<Snapshot, DbErr> {
         }
     }
     for zone in zones {
-        let Some(website) = websites.get(&zone.website_id) else { continue };
-        let Some(manager) = managers.get(&website.manager_id) else { continue };
+        let website = &websites[&zone.website_id];
+        let manager = &managers[&website.manager_id];
         let kind = zone_kind(zone.kind);
         snapshot.websites.entry(website.id).or_default().push((zone.id, zone.name, kind));
         let zone = Zone {
@@ -287,35 +289,35 @@ fn build_trackers(
     append_codes: Vec<tracker_append_code::Model>,
     links: Vec<campaign_tracker::Model>,
 ) -> HashMap<i64, Tracker> {
-    let mut built: HashMap<i64, Tracker> = trackers
+    let mut variables_of: HashMap<i64, Vec<Variable>> = HashMap::new();
+    for variable in variables {
+        variables_of.entry(variable.tracker_id).or_default().push(Variable {
+            id: variable.id,
+            name: variable.name,
+            data_type: variable.data_type,
+            code: variable.code,
+        });
+    }
+    let mut codes_of: HashMap<i64, Vec<String>> = HashMap::new();
+    for code in append_codes {
+        codes_of.entry(code.tracker_id).or_default().push(code.code);
+    }
+    let mut campaigns_of: HashMap<i64, HashMap<i64, ConversionStatus>> = HashMap::new();
+    for link in links {
+        campaigns_of.entry(link.tracker_id).or_default().insert(link.campaign_id, link.status);
+    }
+    trackers
         .into_iter()
         .map(|tracker| {
-            let method = tracker.variable_method;
-            let (variables, append_codes, campaigns) = Default::default();
-            (tracker.id, Tracker { method, variables, append_codes, campaigns })
+            let built = Tracker {
+                method: tracker.variable_method,
+                variables: variables_of.remove(&tracker.id).unwrap_or_default(),
+                append_codes: codes_of.remove(&tracker.id).unwrap_or_default(),
+                campaigns: campaigns_of.remove(&tracker.id).unwrap_or_default(),
+            };
+            (tracker.id, built)
         })
-        .collect();
-    for variable in variables {
-        if let Some(tracker) = built.get_mut(&variable.tracker_id) {
-            tracker.variables.push(Variable {
-                id: variable.id,
-                name: variable.name,
-                data_type: variable.data_type,
-                code: variable.code,
-            });
-        }
-    }
-    for code in append_codes {
-        if let Some(tracker) = built.get_mut(&code.tracker_id) {
-            tracker.append_codes.push(code.code);
-        }
-    }
-    for link in links {
-        if let Some(tracker) = built.get_mut(&link.tracker_id) {
-            tracker.campaigns.insert(link.campaign_id, link.status);
-        }
-    }
-    built
+        .collect()
 }
 
 pub const FALLBACK_IMAGE: &str = "default_banner_image_url";

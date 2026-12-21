@@ -89,6 +89,7 @@ export function ConfirmProvider({ children }: { children: ReactNode }) {
     open?.answer(yes);
     setOpen(undefined);
   };
+  const detail = open?.question.detail;
   return (
     <Confirm value={ask}>
       {children}
@@ -97,13 +98,18 @@ export function ConfirmProvider({ children }: { children: ReactNode }) {
           <AlertDialog.Overlay className={BACKDROP} />
           <AlertDialog.Content
             className={cn(WINDOW, "max-w-md")}
-            aria-describedby={undefined}
+            // The detail is read out with the title, as it may be a warning.
+            {...(!detail && { "aria-describedby": undefined })}
             onCloseAutoFocus={returnFocus}
           >
             <AlertDialog.Title className="font-display text-lg leading-6 font-bold">
               {open?.question.title}
             </AlertDialog.Title>
-            {open?.question.detail && <div className="text-sm">{open.question.detail}</div>}
+            {detail && (
+              <AlertDialog.Description asChild>
+                <div className="text-sm">{detail}</div>
+              </AlertDialog.Description>
+            )}
             <DialogButtons>
               <AlertDialog.Cancel asChild>
                 <Button>Cancel</Button>

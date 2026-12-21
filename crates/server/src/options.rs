@@ -115,8 +115,9 @@ fn mailbox(value: &str) -> Result<Mailbox, String> {
 }
 
 fn base_url(value: &str) -> Result<String, String> {
+    // The parser refuses HTTP and HTTPS without a host.
     let url = url::Url::parse(value).map_err(|error| error.to_string())?;
-    if !matches!(url.scheme(), "http" | "https") || url.host().is_none() {
+    if !matches!(url.scheme(), "http" | "https") {
         return Err("needs to start with http:// or https://".into());
     }
     if url.query().is_some() || url.fragment().is_some() {
@@ -265,5 +266,8 @@ mod tests {
         assert_eq!(address("https://ads.example/?page=1"), Err(extra.into()));
         assert_eq!(address("https://ads.example/#top"), Err(extra.into()));
         assert_eq!(address("ads.example"), Err("relative URL without a base".into()));
+        for nowhere in ["http://", "https://:443/ads", "http:///"] {
+            assert_eq!(address(nowhere), Err("empty host".into()), "{nowhere}");
+        }
     }
 }

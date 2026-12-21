@@ -223,6 +223,26 @@ fn clicks_in_emails_need_no_signature() {
 }
 
 #[test]
+fn clicks_without_a_signature_only_count_for_zones_that_have_the_ad() {
+    run(async |world| {
+        let Scene { banner, zone, .. } = scene(&world, 0, 0).await;
+        // A zone of another manager, which never had the ad.
+        let foreign = world.zone(&world.agency().await).await;
+        let server = world.serve().await;
+        let forged = format!("/d/click?b={}&z={}&t=1&s=made-up&trackonly=1", banner.id, foreign.id);
+        let response = server.get(&browser(), &forged).await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN, "signed parameters need a signature");
+        // Revive's parameters need none, as links in emails and image tags cannot carry one.
+        for zone_id in [foreign.id, zone.id] {
+            let path = format!("/d/click?bannerid={}&zoneid={zone_id}&trackonly=1", banner.id);
+            assert_eq!(server.get(&browser(), &path).await.status(), StatusCode::NO_CONTENT);
+        }
+        server.stop(&world).await;
+        assert_eq!(totals(&world).await, [(banner.id, 0, 0, 1), (banner.id, zone.id, 0, 1)]);
+    });
+}
+
+#[test]
 fn a_viewer_who_clicks_again_is_counted_once_per_period() {
     run(async |world| {
         let Scene { banner, zone, .. } = scene(&world, 0, 0).await;

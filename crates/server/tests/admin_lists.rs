@@ -245,15 +245,24 @@ fn probabilities_are_those_of_delivery() {
         near(&chances[1], 0.2);
         near(&chances[2], 0.6);
         near(&chances[3], 0.2);
-        assert_eq!(column(&rows, "has_caps"), [false; 4]);
+        assert_eq!(column(&rows, "banner_caps"), [false; 4]);
+        assert_eq!(column(&rows, "campaign_caps"), [false; 4]);
 
         let rules = json!({
             "rules": [{ "logical": "and", "type": "source", "op": "is", "value": "x" }],
             "total_cap": 2, "session_cap": 0, "block_seconds": 0,
         });
         client.put(&format!("/banners/{}/rules", contract.id), rules).await.ok();
+        // Caps of a campaign are set on the campaign, so they are told apart.
+        let id = rows[2]["campaign_id"].as_i64().unwrap();
+        let campaign = campaign::Entity::find_by_id(id).one(&world.db).await.unwrap().unwrap();
+        let mut campaign = campaign.into_active_model();
+        campaign.block_seconds = Set(60);
+        campaign.update(&world.db).await.unwrap();
         let rows = client.get(&format!("/zones/{}/probabilities", zone.id)).await.ok();
-        assert_eq!((&rows[1]["has_rules"], &rows[1]["has_caps"]), (&json!(true), &json!(true)));
+        assert_eq!(column(&rows, "has_rules"), [false, true, false, false]);
+        assert_eq!(column(&rows, "banner_caps"), [false, true, false, false]);
+        assert_eq!(column(&rows, "campaign_caps"), [false, false, true, false]);
         let none = client.get(&format!("/zones/{}/probabilities", empty.id)).await.ok();
         assert_eq!(none, json!([]));
         // A zone that delivery does not know yet has no ads either.
@@ -299,16 +308,26 @@ fn users_are_only_found_by_those_who_may_add_them() {
 fn the_first_administrator_is_created_once() {
     run(async |world: World| {
         assert!(
-            create_admin(&world.db, "no spaces", "a@example.com", common::PASSWORD).await.is_err()
+            create_admin(&world.db, "no spaces", "a@example.com", common::PASSWORD.as_str())
+                .await
+                .is_err()
         );
-        create_admin(&world.db, "root", "root@example.com", common::PASSWORD).await.unwrap();
-        create_admin(&world.db, "second", "second@example.com", common::PASSWORD).await.unwrap();
+        create_admin(&world.db, "root", "root@example.com", common::PASSWORD.as_str())
+            .await
+            .unwrap();
+        create_admin(&world.db, "second", "second@example.com", common::PASSWORD.as_str())
+            .await
+            .unwrap();
         // The first one gets a manager to work with, like with Revive's installer.
         let accounts = account::Entity::find().order_by_id_asc().all(&world.db).await.unwrap();
         let names: Vec<_> = accounts.iter().map(|account| account.name.as_str()).collect();
         assert_eq!(names, ["Administrator account", "Default manager"]);
         assert_eq!(account_user::Entity::find().count(&world.db).await.unwrap(), 3);
-        assert!(create_admin(&world.db, "root", "x@example.com", common::PASSWORD).await.is_err());
+        assert!(
+            create_admin(&world.db, "root", "x@example.com", common::PASSWORD.as_str())
+                .await
+                .is_err()
+        );
         assert_eq!(user::Entity::find().count(&world.db).await.unwrap(), 2);
         let server = world.serve().await;
         let client = Client::login(&server, "second").await;

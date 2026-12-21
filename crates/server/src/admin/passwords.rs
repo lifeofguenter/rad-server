@@ -76,8 +76,8 @@ struct Link {
 
 impl Link {
     fn of(user: &user::Model) -> Self {
-        let password = user.password_hash.as_deref().unwrap_or_default();
-        Self { user_id: user.id, mark: digest(&format!("{password}\n{}", user.email)) }
+        let hash = user.password_hash.as_deref().unwrap_or_default();
+        Self { user_id: user.id, mark: digest(&format!("{hash}\n{}", user.email)) }
     }
 }
 

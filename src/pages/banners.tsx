@@ -811,8 +811,7 @@ export function Banner() {
               )}
             </Card>
             <ApiForm
-              // A saved file is not sent a second time, and its size shows up.
-              key={`${id} ${saves}`}
+              key={id}
               values={toValues(form)}
               disabled={!can("banner_edit")}
               save={(values) =>

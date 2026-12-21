@@ -14,6 +14,8 @@ WORKDIR /app
 COPY Cargo.toml Cargo.lock ./
 COPY crates crates
 COPY --from=web /app/crates/webui/dist crates/webui/dist
+# The server's build reads uap-core's rules for naming browsers and systems.
+COPY --from=web /app/node_modules/uap-core/regexes.yaml node_modules/uap-core/regexes.yaml
 RUN --mount=type=cache,target=/usr/local/cargo/registry --mount=type=cache,target=/app/target \
     cargo build --release --locked --package reoxide-server && cp target/release/reoxide-server /
 

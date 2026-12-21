@@ -12,9 +12,11 @@ use reoxide_entity::{
 use reoxide_server::app::App;
 use reoxide_server::mail::Mailer;
 use reoxide_server::maintenance;
+use reoxide_server::maintenance::notices::Notifier;
 use reoxide_server::settings::Settings;
 use sea_orm::{
-    ActiveModelTrait, ActiveValue::Set, ConnectionTrait, EntityTrait, IntoActiveModel, QueryOrder,
+    ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, EntityTrait, IntoActiveModel,
+    QueryFilter, QueryOrder,
 };
 
 fn at(time: &str) -> DateTime<Utc> {
@@ -533,6 +535,43 @@ fn each_address_gets_a_warning_once_and_only_what_it_asked_for() {
         assert_eq!(recipients(&sent[1..]), ["alex@shop.example"], "once for both accounts");
         let ending = "Your campaign shown below is due to end on 2026-12-18.";
         assert!(plain(&sent[1].1).contains(ending), "{}", sent[1].1);
+    });
+}
+
+#[test]
+fn a_campaign_deleted_while_warnings_go_out_gets_none() {
+    run(async |world| {
+        configure(&world).await;
+        let agency = world.agency().await;
+        change_advertiser(&world, &agency, |_| {}).await;
+        let (ending, deleted) =
+            (world.campaign(&agency, 0).await, world.campaign(&agency, 0).await);
+        for (campaign, end) in [(&ending, "18T12:30:00"), (&deleted, "18T12:45:00")] {
+            change_campaign(&world, campaign, |row| row.ends_at = Set(Some(at(end)))).await;
+        }
+        // A mail server that takes the first email, and fails it once the other campaign is gone.
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("smtp://{}", server.local_addr().unwrap());
+        let mailer = Mailer::new(Some(&url), "https://admin.example").unwrap();
+        let settings = Settings::load(&world.db).await.unwrap();
+        let notifier = Notifier::new(&world.db, &mailer, &settings).await.unwrap();
+        let warning = notifier.warnings(at("16T12:00:00"), at("16T13:00:00"));
+        let deleting = async {
+            let (first, _) = server.accept().await.unwrap();
+            campaign::Entity::delete_by_id(deleted.id).exec(&world.db).await.unwrap();
+            drop(first);
+            loop {
+                drop(server.accept().await.unwrap());
+            }
+        };
+        tokio::select! {
+            warned = warning => warned.unwrap(),
+            () = deleting => {}
+        }
+        let failed = event_log::Entity::find().filter(event_log::Column::Kind.eq("mail_failed"));
+        let failed = failed.all(&world.db).await.unwrap();
+        let about: Vec<_> = failed.iter().map(|row| row.object_id).collect();
+        assert_eq!(about, [Some(ending.id)]);
     });
 }
 

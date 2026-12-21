@@ -12,6 +12,7 @@
 //! - The registrable domain list matches any hostname with the same ending in Revive, so
 //!   `example.com` also admits `notexample.com`. Here the registrable domain has to be equal.
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr};
@@ -405,7 +406,7 @@ enum Check {
     Hour(SetOp, Vec<u8>, Tz),
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 enum Field {
     UserAgent,
     Browser,
@@ -464,7 +465,13 @@ impl Check {
                 Self::version(Field::Browser, name, Field::BrowserVersion, *op, version)
             }
             Condition::Os { name, op, version } => {
-                let version = windows_version(name, version).unwrap_or(version);
+                let number;
+                let version = if is_windows(name) {
+                    number = windows_number(version);
+                    &number
+                } else {
+                    version
+                };
                 Self::version(Field::Os, name, Field::OsVersion, *op, version)
             }
             Condition::ClientDomain { op, value } => Ok(Self::Suffix(Text::new(*op, value)?)),
@@ -582,7 +589,11 @@ impl Check {
                 let Some((op, wanted)) = test else {
                     return true;
                 };
-                match leading_version(version.of(facts)) {
+                let mut actual = Cow::Borrowed(version.of(facts));
+                if *version == Field::OsVersion && is_windows(&facts.os) {
+                    actual = Cow::Owned(windows_number(&actual));
+                }
+                match leading_version(&actual) {
                     Some(actual) => op.holds(compare_versions(&actual, wanted)),
                     None => *op == Comparison::NotEqual,
                 }
@@ -800,25 +811,28 @@ fn in_range(values: &[u8], max: u8) -> Result<Vec<u8>, RuleError> {
     }
 }
 
-/// Windows versions are known by name, but browsers report the NT version.
-fn windows_version(os: &str, version: &str) -> Option<&'static str> {
-    if normalise(os) != "windows" {
-        return None;
-    }
-    Some(match normalise(version).as_str() {
+fn is_windows(os: &str) -> bool {
+    normalise(os) == "windows"
+}
+
+/// Windows versions before 7 are known by name. They compare by the numbers Revive gives them in
+/// `OsVersion.res.inc.php`, and 7, 8, 8.1, 10 and 11 by their own. Each is one release, so 8 is
+/// 8.0 and does not take in 8.1 as macOS 10 takes in 10.15.
+fn windows_number(version: &str) -> String {
+    let number = match normalise(version).as_str() {
         "95" => "3.5",
         "98" => "3.6",
         "me" => "3.7",
-        "nt" => "4.0",
-        "2000" => "5.0",
+        "nt" | "nt 4.0" => "4",
+        "2000" => "5",
         "xp" => "5.1",
-        "vista" => "6.0",
-        "7" => "6.1",
-        "8" => "6.2",
-        "8.1" => "6.3",
-        "10" | "11" => "10.0",
-        _ => return None,
-    })
+        "vista" => "5.2",
+        // Windows 8 and 8.1 on ARM.
+        "rt" => "8",
+        "rt 8.1" => "8.1",
+        _ => version.trim(),
+    };
+    if number.contains('.') { number.to_owned() } else { format!("{number}.0") }
 }
 
 fn parse_version(version: &str) -> Option<Vec<u32>> {
@@ -962,37 +976,37 @@ mod tests {
 
     #[test]
     fn windows_versions_go_by_name() {
-        let facts = Facts { os: "Windows".into(), os_version: "6.1".into(), ..Default::default() };
-        let hit = |op: &str, version: &str| {
-            check(json!({"type": "os", "name": "Windows", "op": op, "version": version}), &facts)
+        let facts = |version: &str| Facts {
+            os: "Windows".into(),
+            os_version: version.into(),
+            ..Default::default()
         };
-        assert!(hit("equal", "7"));
-        assert!(hit("greater", "XP"));
-        assert!(hit("greater_or_equal", "7"));
-        assert!(!hit("greater_or_equal", "8"));
-        assert!(hit("less", "10"));
+        let hit = |op: &str, rule: &str, version: &str| {
+            let rule = json!({"type": "os", "name": "Windows", "op": op, "version": rule});
+            check(rule, &facts(version))
+        };
+        assert!(hit("equal", "7", "7"));
+        assert!(hit("greater", "XP", "7"));
+        assert!(hit("greater_or_equal", "7", "7"));
+        assert!(!hit("greater_or_equal", "8", "7"));
+        assert!(hit("less", "10", "7"));
+        assert!(hit("greater", "10", "11"), "11 is only known from what the browser reports");
+        assert!(hit("equal", "8", "RT"), "Windows RT is Windows 8 on ARM");
+        assert!(hit("equal", "8.1", "RT 8.1"), "and Windows RT 8.1 is Windows 8.1");
+        assert!(hit("greater", "8", "RT 8.1"));
+        assert!(hit("equal", "NT", "NT 4.0"));
 
-        let names = [
-            ("95", "3.5"),
-            ("98", "3.6"),
-            ("ME", "3.7"),
-            ("NT", "4.0"),
-            ("2000", "5.0"),
-            ("XP", "5.1"),
-            ("Vista", "6.0"),
-            ("7", "6.1"),
-            ("8", "6.2"),
-            ("8.1", "6.3"),
-            ("10", "10.0"),
-        ];
-        for (name, _) in names {
-            let rule = json!({"type": "os", "name": "Windows", "op": "equal", "version": name});
-            let matching = names.iter().filter(|(_, version)| {
-                let os_version = (*version).into();
-                check(rule.clone(), &Facts { os: "Windows".into(), os_version, ..facts.clone() })
-            });
-            let matching: Vec<_> = matching.map(|(name, _)| *name).collect();
-            assert_eq!(matching, [name]);
+        // As in Revive's OsVersion.res.inc.php, the names before Windows 7 have numbers.
+        let names =
+            ["95", "98", "ME", "NT 4.0", "2000", "XP", "Vista", "7", "8", "8.1", "10", "11"];
+        for (at, name) in names.iter().enumerate() {
+            let rule = |op| json!({"type": "os", "name": "Windows", "op": op, "version": name});
+            let matching = |op| {
+                let found = names.iter().filter(|version| check(rule(op), &facts(version)));
+                found.copied().collect::<Vec<_>>()
+            };
+            assert_eq!(matching("equal"), [*name]);
+            assert_eq!(matching("less"), names[..at], "before {name}");
         }
     }
 
@@ -1356,7 +1370,8 @@ mod tests {
         let rule = |os: &str, version: &str| json!({"type": "os", "name": os, "op": "equal", "version": version});
         assert!(check(rule("macOS", "10"), &facts("macOS", "10.15")));
         assert!(!check(rule("macOS", "10"), &facts("macOS", "11.2")));
-        assert!(check(rule("Windows", "6.1"), &facts("Windows", "6.1")), "an NT version as is");
+        assert!(check(rule("Windows", "10"), &facts("Windows", "10")));
+        assert!(!check(rule("Windows", "10"), &facts("Windows", "11")));
     }
 
     #[test]

@@ -100,6 +100,8 @@ jobs:
 
       - name: Compile the server
         run: |
+          # A tag is the version of a release. Anything else is a development build.
+          if [[ $GITHUB_REF == refs/tags/v* ]]; then export REOXIDE_VERSION=${GITHUB_REF_NAME#v}; fi
           cargo build --release --locked --package reoxide-server
           mkdir dist
           cp target/release/reoxide-server dist/

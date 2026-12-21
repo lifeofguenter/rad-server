@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::{Client, PASSWORD, World, app_code, browser, eventually, run};
+use common::{Client, PASSWORD, World, app_code, browser, eventually, run, waiting_for_locks};
 use redis::AsyncCommands;
 use reoxide_entity::audit_log;
 use reoxide_entity::enums::{AccountKind, AuditAction, Permission};
@@ -10,7 +10,7 @@ use reoxide_entity::{account, advertiser as advertisers, user, website, zone};
 use reoxide_server::admin::passwords;
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, EntityTrait, IntoActiveModel, PaginatorTrait,
-    QueryFilter, QueryOrder, SqlErr,
+    QueryFilter, QueryOrder, SqlErr, TransactionTrait,
 };
 use serde_json::json;
 
@@ -100,7 +100,7 @@ fn logging_in_and_out() {
         let nobody = json!({ "username": "nobody", "password": "wrong" });
         assert_eq!(client.post("/session", nobody).await.fails(422), message, "same answer");
 
-        let login = json!({ "username": " ANNA ", "password": PASSWORD });
+        let login = json!({ "username": " ANNA ", "password": PASSWORD.as_str() });
         let address = format!("{}/api/session", server.url);
         let half = client.post("/session", login).await.ok();
         client.get("/session").await.fails(401);
@@ -168,7 +168,7 @@ fn neighbouring_hosts_cannot_choose_the_session() {
             }
             response.json::<serde_json::Value>().await.unwrap()
         };
-        send("POST", "", json!({ "username": "anna", "password": PASSWORD })).await;
+        send("POST", "", json!({ "username": "anna", "password": PASSWORD.as_str() })).await;
         let key = send("POST", "/new-factor/app", json!({})).await["key"].clone();
         let code = json!({ "code": app_code(key.as_str().unwrap(), 0) });
         send("PUT", "/new-factor/app", code).await;
@@ -197,7 +197,7 @@ fn passwords_cannot_be_guessed_by_trying() {
         for _ in 0..10 {
             client.post("/session", wrong.clone()).await.fails(422);
         }
-        let right = json!({ "username": "anna", "password": PASSWORD });
+        let right = json!({ "username": "anna", "password": PASSWORD.as_str() });
         client.post("/session", right.clone()).await.fails(429);
         // Others do not lock the user out.
         let elsewhere = client.http.post(format!("{}/api/session", server.url));
@@ -243,7 +243,7 @@ fn an_office_behind_one_address_can_log_in_all_day() {
         let client = Client::new(&server);
         // One attempt is left for this address.
         world.redis.clone().set::<_, _, ()>("login:127.0.0.1", 49).await.unwrap();
-        let right = json!({ "username": "anna", "password": PASSWORD });
+        let right = json!({ "username": "anna", "password": PASSWORD.as_str() });
         for _ in 0..3 {
             client.post("/session", right.clone()).await.ok();
         }
@@ -262,7 +262,7 @@ fn other_websites_cannot_send_requests() {
         let server = world.serve().await;
         let client = Client::login(&server, "anna").await;
         let cookies = reqwest::Client::new();
-        let login = json!({ "username": "anna", "password": PASSWORD });
+        let login = json!({ "username": "anna", "password": PASSWORD.as_str() });
         let response =
             cookies.post(format!("{}/api/session", server.url)).json(&login).send().await.unwrap();
         assert_eq!(response.status(), 403);
@@ -548,7 +548,8 @@ fn a_new_password_ends_other_sessions() {
             (Client::login(&server, "anna").await, Client::login(&server, "anna").await);
         let wrong = json!({ "current_password": "wrong", "password": "another long one" });
         here.put("/me/password", wrong).await.fails(422);
-        let right = json!({ "current_password": PASSWORD, "password": "another long one" });
+        let right =
+            json!({ "current_password": PASSWORD.as_str(), "password": "another long one" });
         here.put("/me/password", right).await.ok();
         here.get("/session").await.ok();
         elsewhere.get("/session").await.fails(401);
@@ -1089,11 +1090,38 @@ fn users_are_added_to_an_account_once() {
 }
 
 #[test]
+fn a_user_added_to_an_account_that_is_being_deleted_finds_nothing() {
+    run(async |world: World| {
+        let admin = world.account(AccountKind::Admin, "Administrator").await;
+        world.user(admin, "root", &[]).await;
+        let (agency, other) = (world.agency().await, world.agency().await);
+        world.user(agency.manager.account_id, "anna", &[]).await;
+        let server = world.serve().await;
+        let root = Client::login(&server, "root").await;
+        // Somebody deletes the other manager, and is not done yet when anna is added there.
+        let account = other.manager.account_id;
+        let deleting = world.db.begin().await.unwrap();
+        account::Entity::delete_by_id(account).exec(&deleting).await.unwrap();
+        let path = format!("/accounts/{account}/users");
+        let adding = root.post(&path, json!({ "username": "anna", "permissions": [] }));
+        let deleted = async {
+            eventually(async || (waiting_for_locks(&world).await == 1).then_some(())).await;
+            deleting.commit().await.unwrap();
+        };
+        let (added, ()) = tokio::join!(adding, deleted);
+        added.fails(404);
+        let anna = user::Entity::find().filter(user::Column::Username.eq("anna"));
+        assert!(anna.one(&world.db).await.unwrap().is_some(), "she keeps her other account");
+        server.stop(&world).await;
+    });
+}
+
+#[test]
 fn the_first_administrator_gives_a_manager_without_an_address_theirs() {
     run(async |world: World| {
         use reoxide_server::admin::accounts::{Administrator, add_administrator};
         let agency = world.agency().await;
-        let hash = passwords::hash(PASSWORD).await.unwrap();
+        let hash = passwords::hash(PASSWORD.as_str()).await.unwrap();
         let first =
             Administrator { username: "root", email: "root@example.com", password_hash: hash };
         let (user, _) = add_administrator(&world.db, first).await.unwrap();
@@ -1143,7 +1171,7 @@ fn the_first_administrator_leaves_the_address_of_a_manager_that_has_one() {
         let mut manager = agency.manager.clone().into_active_model();
         manager.email = Set("boss@example.com".into());
         manager.update(&world.db).await.unwrap();
-        let hash = passwords::hash(PASSWORD).await.unwrap();
+        let hash = passwords::hash(PASSWORD.as_str()).await.unwrap();
         let first =
             Administrator { username: "root", email: "root@example.com", password_hash: hash };
         add_administrator(&world.db, first).await.unwrap();

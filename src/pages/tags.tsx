@@ -30,7 +30,8 @@ const KINDS: Record<WebsiteTagKind, string> = {
 function AllTags({ website }: { website: number }) {
   const { features } = useSession();
   const kinds = options(KINDS).filter(([kind]) => kind === "page" || !features.disabled_tags.includes(kind));
-  const [kind, setKind] = useState<WebsiteTagKind>(kinds[0]?.[0] ?? "page");
+  // The first that is offered. The one for all zones always is.
+  const [kind, setKind] = useState<WebsiteTagKind>(features.disabled_tags.includes("async") ? "page" : "async");
   const [source, setSource] = useState("");
   const query = useApi<Tags>(withQuery(`/websites/${website}/tags/${kind}`, { source }));
   return (

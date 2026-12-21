@@ -21,10 +21,7 @@ pub struct Subject {
 const NOISE: [&str; 2] = ["updated_at", "id"];
 
 fn fields(row: &impl Serialize) -> Map<String, Value> {
-    match serde_json::to_value(row).expect("rows are plain data") {
-        Value::Object(fields) => fields,
-        _ => Map::new(),
-    }
+    serde_json::to_value(row).and_then(serde_json::from_value).expect("rows are structs")
 }
 
 /// Records a change from `before` to `after`. Without `before` something was created, and without
@@ -37,17 +34,18 @@ pub async fn record<M: Serialize>(
     after: Option<&M>,
 ) -> Result<(), DbErr> {
     let (action, mut details) = match (before, after) {
-        (Some(before), Some(after)) => {
-            let (before, after) = (fields(before), fields(after));
+        (None, Some(row)) => (AuditAction::Create, fields(row)),
+        (Some(row), None) => (AuditAction::Delete, fields(row)),
+        // Without either, nothing has changed either.
+        (before, after) => {
+            let (before, after) = (before.map(fields), after.map(fields));
+            let (before, after) = (before.unwrap_or_default(), after.unwrap_or_default());
             let changed = after.into_iter().filter_map(|(name, to)| {
                 let from = before.get(&name).cloned().unwrap_or_default();
                 (from != to).then(|| (name, json!({ "from": from, "to": to })))
             });
             (AuditAction::Update, changed.collect())
         }
-        (None, Some(row)) => (AuditAction::Create, fields(row)),
-        (Some(row), None) => (AuditAction::Delete, fields(row)),
-        (None, None) => return Ok(()),
     };
     details.retain(|name, _| !NOISE.contains(&name.as_str()));
     if action == AuditAction::Update && details.is_empty() {

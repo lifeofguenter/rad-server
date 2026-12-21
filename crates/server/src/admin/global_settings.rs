@@ -8,8 +8,9 @@ use axum::routing::get;
 use axum::{Json, Router};
 use chrono::{DateTime, Utc};
 use reoxide_core::interval::OperationInterval;
+use reoxide_entity::ad_stat;
 use reoxide_entity::enums::BannerKind;
-use sea_orm::{Iterable, TransactionTrait};
+use sea_orm::{ConnectionTrait, EntityTrait, Iterable, QuerySelect, TransactionTrait};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use ts_rs::TS;
@@ -155,6 +156,23 @@ fn keep_fixed(app: &App, before: &Settings, after: &Settings) -> Result<(), Erro
 /// Why something that the server was started with cannot be changed.
 const FIXED: &str = "Set where the server is started";
 
+/// Statistics, forecasts and prices go by the length of the intervals that they were counted in,
+/// which their rows do not record. Revive has it in its configuration file.
+async fn keep_interval(
+    db: &impl ConnectionTrait,
+    before: &Settings,
+    after: &Settings,
+) -> Result<(), Error> {
+    if before.priority.interval_minutes == after.priority.interval_minutes {
+        return Ok(());
+    }
+    let counted = ad_stat::Entity::find().select_only().expr(1).into_tuple::<i32>().one(db).await?;
+    match counted {
+        Some(_) => Err(Error::field("interval_minutes", "Fixed once something is counted")),
+        None => Ok(()),
+    }
+}
+
 async fn show(State(app): State<Arc<App>>, actor: Actor) -> Result<Json<SettingsView>, Error> {
     actor.admin()?;
     let settings = Settings::load(&app.db).await?;
@@ -188,6 +206,7 @@ async fn update(
         Settings::deserialize(&groups).map_err(|error| Error::Malformed(error.to_string()))?;
     check(&settings)?;
     keep_fixed(&app, &before, &settings)?;
+    keep_interval(&db, &before, &settings).await?;
     settings.save_groups(&db, |group| changed.contains(group)).await?;
     let subject = audit::Subject {
         context: "settings",

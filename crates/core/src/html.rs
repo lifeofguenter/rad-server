@@ -45,10 +45,10 @@ pub fn track_clicks(code: &str, click_url: &str, rewrite: bool) -> String {
 }
 
 fn track_link(link: &Captures) -> String {
-    let (quote, destination) = match (link.get(2), link.get(3)) {
-        (Some(url), _) => ('"', url.as_str()),
-        (None, Some(url)) => ('\'', url.as_str()),
-        (None, None) => return link[0].to_owned(),
+    // LINK has the address in double quotes (group 2) or else in single quotes (group 3).
+    let (quote, destination) = match link.get(2) {
+        Some(url) => ('"', url.as_str()),
+        None => ('\'', &link[3]),
     };
     let destination = encode(&html_escape::decode_html_entities(destination));
     let attributes = [&link[1], &link[4]]

@@ -843,7 +843,7 @@ async fn preview(
     let style = "<style>body{margin:0}</style>";
     let page = tags::document("Preview", style, &rendered.html);
     let mut headers = tags::no_store(tags::HTML);
-    headers.insert(CONTENT_SECURITY_POLICY, tags::SANDBOX);
+    headers.insert(CONTENT_SECURITY_POLICY, tags::PREVIEW_SANDBOX);
     Ok((headers, page).into_response())
 }
 

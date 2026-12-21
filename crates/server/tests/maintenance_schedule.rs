@@ -3,14 +3,16 @@
 
 mod common;
 
-use std::time::{Duration, SystemTime};
+use std::net::SocketAddr;
+use std::time::{Duration, Instant, SystemTime};
 
 use chrono::Utc;
-use common::{LOG, World, browser, eventually, run};
+use common::{LOG, World, browser, eventually, run, waiting_for_locks};
 use redis::AsyncCommands;
 use reoxide_entity::enums::{CampaignStatus, MaintenanceKind, ZoneKind};
 use reoxide_entity::{
-    account_user, ad_stat, advertiser, campaign, maintenance_run, setting, upload, user, zone,
+    account_user, ad_stat, advertiser, banner_zone, campaign, maintenance_run, setting, upload,
+    user, zone,
 };
 use reoxide_server::app::App;
 use reoxide_server::delivery::geo::GeoDetail;
@@ -18,12 +20,15 @@ use reoxide_server::maintenance;
 use reoxide_server::maxmind::{self, MaxMind};
 use reoxide_server::options::{Options, Role};
 use reoxide_server::settings::Settings;
-use sea_orm::sea_query::{Expr, Func, Query};
+use sea_orm::sea_query::{Expr, ExprTrait, Func, Query};
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, EntityTrait, IntoActiveModel,
-    PaginatorTrait, QueryFilter, TransactionTrait,
+    PaginatorTrait, QueryFilter, QuerySelect, TransactionTrait,
 };
 use serde_json::json;
+use testcontainers_modules::redis::Redis;
+use testcontainers_modules::testcontainers::ImageExt;
+use testcontainers_modules::testcontainers::runners::AsyncRunner;
 use tokio_util::sync::CancellationToken;
 
 fn logged(text: &str) -> bool {
@@ -222,13 +227,183 @@ fn a_mail_server_that_does_not_answer_does_not_keep_the_server_from_stopping() {
 }
 
 /// Held by whoever does maintenance, as `maintenance::try_lock` takes it.
-async fn hold_maintenance_lock(world: &World) -> sea_orm::DatabaseTransaction {
+const MAINTENANCE: i64 = 7_265_110;
+/// Held by whoever looks for a database at MaxMind.
+const MAXMIND: i64 = 7_265_111;
+
+/// Takes a lock as another server would, if nobody holds it.
+async fn try_lock(world: &World, key: i64) -> Option<sea_orm::DatabaseTransaction> {
     let held = world.db.begin().await.unwrap();
-    let lock = Func::cust("pg_try_advisory_xact_lock").arg(7_265_110_i64);
+    let lock = Func::cust("pg_try_advisory_xact_lock").arg(key);
     let query = Query::select().expr_as(lock, "locked").to_owned();
     let row = held.query_one(&query).await.unwrap().unwrap();
-    assert!(row.try_get::<bool>("", "locked").unwrap());
-    held
+    row.try_get::<bool>("", "locked").unwrap().then_some(held)
+}
+
+async fn hold_maintenance_lock(world: &World) -> sea_orm::DatabaseTransaction {
+    try_lock(world, MAINTENANCE).await.expect("nobody holds it")
+}
+
+/// Ends the connection that holds a lock, as Postgres does with one that is idle for too long.
+async fn end_holder_of(world: &World, key: i64) {
+    let here = Query::select()
+        .column("oid")
+        .from("pg_database")
+        .and_where(Expr::col("datname").eq(Func::cust("current_database")))
+        .to_owned();
+    let holder = Query::select()
+        .column("pid")
+        .from("pg_locks")
+        .and_where(Expr::col("locktype").eq("advisory"))
+        .and_where(Expr::col("objid").eq(key))
+        .and_where(Expr::col("granted").eq(true))
+        .and_where(Expr::col("database").in_subquery(here))
+        .to_owned();
+    let row = world.db.query_one(&holder).await.unwrap().expect("somebody holds it");
+    let pid: i32 = row.try_get("", "pid").unwrap();
+    let end = Func::cust("pg_terminate_backend").arg(pid);
+    let ended = world.db.query_one(&Query::select().expr_as(end, "ended").to_owned()).await;
+    assert!(ended.unwrap().unwrap().try_get::<bool>("", "ended").unwrap());
+}
+
+#[test]
+fn a_long_run_keeps_its_lock_and_its_news_even_if_the_lock_is_lost() {
+    run(async |world| {
+        let agency = world.agency().await;
+        let zone = world.zone(&agency).await;
+        let campaign = world.campaign(&agency, 0).await;
+        let banner = world.html_banner(&campaign, "ad").await;
+        world.link(&banner, &zone).await;
+        // As some managed databases do, Postgres ends transactions that are idle for 3 seconds.
+        let idle = "options=-c%20idle_in_transaction_session_timeout%3D3000";
+        let url = format!("{}?{idle}", world.database_url);
+        let app = app(&world, |options| options.database_url = url).await;
+        // The run waits for this before it sets the priorities.
+        let pause = world.db.begin().await.unwrap();
+        banner_zone::Entity::find().lock_exclusive().all(&pause).await.unwrap();
+        let running = tokio::spawn({
+            let app = app.clone();
+            async move { maintenance::run_if_due(&app, Utc::now()).await }
+        });
+        eventually(async || (waiting_for_locks(&world).await == 1).then_some(())).await;
+        // Longer than Postgres lets a transaction be idle.
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert!(try_lock(&world, MAINTENANCE).await.is_none(), "still held");
+
+        end_holder_of(&world, MAINTENANCE).await;
+        eventually(async || logged("a lock ended before its work was done").then_some(())).await;
+        pause.commit().await.unwrap();
+        let news = running.await.unwrap().unwrap();
+        assert!(news.is_some(), "what changed is still told");
+        assert!(logged("the maintenance lock ended before the run"));
+    });
+}
+
+#[test]
+fn a_server_that_starts_while_another_looks_at_maxmind_leaves_it_to_that_one() {
+    run(async |world| {
+        let maxmind_url = maxmind_server().await;
+        let app = app(&world, |options| {
+            options.maxmind_url = maxmind_url;
+            options.maxmind_account_id = Some("42".into());
+            options.maxmind_license_key = Some("right-key".into());
+        });
+        let app = app.await;
+        let other_server = try_lock(&world, MAXMIND).await.unwrap();
+        maxmind::update_if_due(&app, Utc::now()).await.unwrap();
+        assert_eq!(MaxMind::load(&world.db).await.unwrap(), MaxMind::default(), "not looked at");
+        other_server.commit().await.unwrap();
+        let error = maxmind::update_if_due(&app, Utc::now()).await.unwrap_err();
+        assert_eq!(format!("{error:#}"), "there is no database in the archive");
+    });
+}
+
+#[test]
+fn a_look_at_maxmind_lets_go_of_its_lock_once_it_is_done() {
+    run(async |world| {
+        let app = app(&world, |_| {}).await;
+        // Whether a lock outlives its look depends on when the pool takes its connection back.
+        for look in 1..=30 {
+            maxmind::update_if_due(&app, Utc::now()).await.unwrap();
+            // As the next look of this server takes it.
+            let next = app.db.begin().await.unwrap();
+            let lock = Func::cust("pg_try_advisory_xact_lock").arg(MAXMIND);
+            let query = Query::select().expr_as(lock, "locked").to_owned();
+            let row = next.query_one(&query).await.unwrap().unwrap();
+            let locked = row.try_get::<bool>("", "locked").unwrap();
+            next.commit().await.unwrap();
+            assert!(locked, "look {look}: the next one may look at once");
+        }
+    });
+}
+
+#[test]
+fn health_answers_at_once_while_the_databases_do_not() {
+    run(async |world| {
+        let redis = Redis::default().with_tag("8-alpine").start().await.unwrap();
+        let port = redis.get_host_port_ipv4(6379).await.unwrap();
+        let app = app(&world, |options| options.redis_url = format!("redis://127.0.0.1:{port}"));
+        let app = app.await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/health", listener.local_addr().unwrap());
+        let router = reoxide_server::http::router(app.clone());
+        let service = router.into_make_service_with_connect_info::<SocketAddr>();
+        tokio::spawn(axum::serve(listener, service).into_future());
+        // Every connection is in use, and Redis has gone away.
+        let mut busy = Vec::new();
+        for _ in 0..20 {
+            busy.push(app.db.begin().await.unwrap());
+        }
+        redis.stop().await.unwrap();
+        for _ in 0..2 {
+            let started = Instant::now();
+            let health = reqwest::get(&url).await.unwrap().json::<serde_json::Value>().await;
+            assert_eq!(health.unwrap(), json!({ "redis": false, "database": false }));
+            assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
+        }
+        // Queries give up too, rather than after half a minute.
+        let started = Instant::now();
+        assert!(app.db.ping().await.is_err());
+        assert!(started.elapsed() < Duration::from_secs(15), "{:?}", started.elapsed());
+    });
+}
+
+#[test]
+fn changes_reach_delivery_while_a_geoip_database_is_on_its_way() {
+    run(async |world| {
+        world.postpone_maintenance().await;
+        let agency = world.agency().await;
+        let zone = world.zone(&agency).await;
+        let campaign = world.campaign(&agency, 0).await;
+        let banner = world.html_banner(&campaign, "first ad").await;
+        world.link(&banner, &zone).await;
+        // A bucket that takes requests and never answers.
+        let bucket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", bucket.local_addr().unwrap());
+        let ads = world.serve_with(|options| {
+            options.roles = vec![Role::Delivery];
+            unreachable_storage(options);
+            options.storage.s3_endpoint = Some(endpoint);
+        });
+        let ads = ads.await;
+        let publisher = app(&world, |_| {}).await;
+        let account =
+            MaxMind { account_id: "42".into(), file: "geoip-slow".into(), ..MaxMind::default() };
+        account.save(&world.db).await.unwrap();
+        publisher.publish_change().await;
+        let asking = tokio::time::timeout(Duration::from_secs(30), bucket.accept()).await;
+        let _asking = asking.expect("the database is asked for").unwrap();
+
+        let mut changed = banner.into_active_model();
+        changed.html = Set("second ad".into());
+        changed.update(&world.db).await.unwrap();
+        publisher.publish_change().await;
+        let frame = format!("/d/frame?zoneid={}", zone.id);
+        let shown = async || ads.get(&browser(), &frame).await.text().await.unwrap();
+        // The database is still on its way, and no second download has been started for it.
+        eventually(async || shown().await.contains("second ad").then_some(())).await;
+        ads.stop(&world).await;
+    });
 }
 
 /// The last command of each connection to the Redis database of the test.

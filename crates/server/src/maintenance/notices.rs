@@ -186,7 +186,8 @@ impl<'a> Notifier<'a> {
             if reasons.is_some() {
                 let preferences = self.preferences.of(subject.advertiser.account_id);
                 let today = now.with_timezone(&preferences.timezone).date_naive();
-                self.delivery_report(&subject.advertiser, today, Some(id)).await?;
+                let advertiser = &subject.advertiser;
+                self.delivery_report(advertiser, &subject.manager, today, Some(id)).await?;
             }
         }
         Ok(())
@@ -326,18 +327,19 @@ impl<'a> Notifier<'a> {
             return Ok(());
         }
         let advertisers = advertiser::Entity::find()
+            .find_both_related(manager::Entity)
             .filter(advertiser::Column::Report.eq(true))
             .order_by_asc(advertiser::Column::Id)
             .all(self.db)
             .await?;
-        for advertiser in advertisers {
+        for (advertiser, manager) in advertisers {
             let timezone = self.preferences.of(advertiser.account_id).timezone;
             let today = now.with_timezone(&timezone).date_naive();
             let is_due = advertiser.report_last_date.is_none_or(|last| {
                 (today - last).num_days() >= i64::from(advertiser.report_interval.max(1))
             });
             if is_due {
-                self.delivery_report(&advertiser, today, None).await?;
+                self.delivery_report(&advertiser, &manager, today, None).await?;
             }
         }
         Ok(())
@@ -348,16 +350,13 @@ impl<'a> Notifier<'a> {
     async fn delivery_report(
         &self,
         advertiser: &advertiser::Model,
+        manager: &manager::Model,
         today: NaiveDate,
         only: Option<i64>,
     ) -> Result<(), DbErr> {
         if !advertiser.report {
             return Ok(());
         }
-        let Some(manager) = manager::Entity::find_by_id(advertiser.manager_id).one(self.db).await?
-        else {
-            return Ok(());
-        };
         let timezone = self.preferences.of(advertiser.account_id).timezone;
         let last_day = if only.is_some() { today } else { today - Duration::days(1) };
         let period = Period { from: advertiser.report_last_date, to: last_day, timezone };
@@ -390,14 +389,14 @@ impl<'a> Notifier<'a> {
             let email = Email {
                 kind: "report_mailed",
                 object_id: advertiser.id,
-                from: self.sender(Some(&manager)),
+                from: self.sender(Some(manager)),
                 subject: format!("Advertiser report: {}", advertiser.name),
                 text: format!(
                     "Dear {},\n\nBelow you will find the banner statistics for {}:\n{span}\n\n\
                      {text}\n{}",
                     greeting(&person, advertiser),
                     one_line(&advertiser.name),
-                    self.regards(Some(&manager)),
+                    self.regards(Some(manager)),
                 ),
                 to: person,
             };

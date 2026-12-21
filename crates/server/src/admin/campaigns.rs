@@ -32,7 +32,7 @@ use super::audit::{self, Subject};
 use super::error::{Error, Valid, problem};
 use super::{Created, trimmed};
 use crate::app::App;
-use crate::maintenance::campaigns::{StopReason, reached, totals};
+use crate::maintenance::campaigns::{StopReason, stop_reasons, totals};
 use crate::maintenance::priorities::ECPM_LEVELS;
 use crate::preferences::Preferences;
 use crate::timezone::{first_moment, last_moment};
@@ -182,7 +182,7 @@ pub fn status(
     if campaign.status == Paused {
         return Paused;
     }
-    if campaign.ends_at.is_some_and(|end| end < now) || !reached(campaign, delivered).is_empty() {
+    if !stop_reasons(campaign, delivered, now).is_empty() {
         return Expired;
     }
     if campaign.starts_at.is_some_and(|start| start > now) {
@@ -200,7 +200,7 @@ fn inactive_reasons(
     if campaign.status == CampaignStatus::Running {
         return Vec::new();
     }
-    let mut reasons: Vec<_> = reached(campaign, delivered)
+    let mut reasons: Vec<_> = stop_reasons(campaign, delivered, now)
         .into_iter()
         .map(|reason| match reason {
             StopReason::Impressions => InactiveReason::NoImpressions,
@@ -211,9 +211,6 @@ fn inactive_reasons(
         .collect();
     if campaign.starts_at.is_some_and(|start| start > now) {
         reasons.push(InactiveReason::NotStarted);
-    }
-    if campaign.ends_at.is_some_and(|end| end < now) {
-        reasons.push(InactiveReason::Ended);
     }
     reasons.extend(lacks(campaign, uses_ecpm));
     reasons

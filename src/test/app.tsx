@@ -155,11 +155,12 @@ export const refusal = (status: number, message: string, fields: Record<string, 
 export function open(path: string) {
   const router = createMemoryRouter(routes, { initialEntries: [path] });
   const user = userEvent.setup();
+  const client = createQueryClient();
   const { unmount } = render(
-    <QueryClientProvider client={createQueryClient()}>
+    <QueryClientProvider client={client}>
       <RouterProvider router={router} />
       <Toaster />
     </QueryClientProvider>,
   );
-  return { router, user, unmount };
+  return { router, user, unmount, client };
 }

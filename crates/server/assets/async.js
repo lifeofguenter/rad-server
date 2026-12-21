@@ -12,6 +12,8 @@
 
     var prefix = 'reoxide-' + Object.keys(all).length + '-';
     var sequence = 0;
+    // What the browser reports about itself, once it has.
+    var hints = null;
 
     var reoxide = all[ID] = {
         // Page code can cancel the start by setting event.detail.start to false.
@@ -26,7 +28,9 @@
         refresh: function () {
             var request = detect();
             if (request.zones.length) {
-                load(request);
+                ask(function (found) {
+                    load(request, found);
+                });
             }
         },
 
@@ -75,8 +79,47 @@
         return request;
     }
 
-    function load(request) {
+    // Chromium browsers keep the versions of themselves and of the system out of the user agent,
+    // but tell them when asked. Rules on browsers and systems compare these.
+    function ask(callback) {
+        var agent = win.navigator.userAgentData;
+        if (hints || !agent || !agent.getHighEntropyValues) {
+            callback(hints || {});
+            return;
+        }
+        var waiting = true;
+        function answer(found) {
+            if (waiting) {
+                waiting = false;
+                callback(found);
+            }
+        }
+        // Ads do not wait long for them, and the next refresh takes them if they come later.
+        setTimeout(function () {
+            answer({});
+        }, 250);
+        agent.getHighEntropyValues(['platformVersion', 'fullVersionList']).then(function (values) {
+            hints = {
+                uap: values.platform || '',
+                uapv: values.platformVersion || '',
+                uafv: (values.fullVersionList || []).map(function (brand) {
+                    return brand.brand + '/' + brand.version;
+                }).join(';')
+            };
+            answer(hints);
+        }, function () {
+            hints = {};
+            answer(hints);
+        });
+    }
+
+    function load(request, found) {
         var data = request.params;
+        Object.keys(found).forEach(function (name) {
+            if (found[name]) {
+                data[name] = found[name];
+            }
+        });
         data.zones = request.zones.join('|');
         data.prefix = prefix;
         data.loc = doc.location.href;

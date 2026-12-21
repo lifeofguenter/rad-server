@@ -252,6 +252,9 @@ describe("geotargeting", () => {
     await user.type(account, "42");
     expect(key).not.toBeRequired();
     expect(await save(user, sent)).toEqual({ account_id: "42", license_key: "" });
+    await user.type(key, "another secret");
+    expect(await save(user, sent)).toEqual({ account_id: "42", license_key: "another secret" });
+    expect(key).toHaveValue("");
   });
 
   test("a problem says when it was found", async () => {

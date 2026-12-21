@@ -58,11 +58,9 @@ pub async fn announce(app: &App) -> Result<(), Error> {
     }
     let code = random_token();
     app.redis.clone().set_ex::<_, _, ()>(key(&code), 1, CODE_SECONDS).await?;
+    let link = format!("{}/setup/{code}", app.options.admin_address());
     // A warning, or it would be missing in logs without informational messages.
-    tracing::warn!(
-        "create the first administrator at {}/setup/{code}",
-        app.options.admin_address()
-    );
+    tracing::warn!("create the first administrator at {link}");
     Ok(())
 }
 
