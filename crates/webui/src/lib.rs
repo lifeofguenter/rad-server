@@ -1,13 +1,21 @@
 //! The admin interface, as built by Vite into `dist`.
+#![cfg_attr(coverage_nightly, feature(coverage_attribute))]
 
 use std::borrow::Cow;
 
-use rust_embed::{Embed, EmbeddedFile};
+use embedded::Files;
+use rust_embed::EmbeddedFile;
 
-#[derive(Embed)]
-#[folder = "dist/"]
-#[exclude = ".gitkeep"]
-struct Files;
+/// In a release build the files are part of the program. A debug build reads them from `dist`.
+// What the derive writes leaves a counter for coverage that stays at 0, even with every function it
+// writes called. That is not our code, so it is left out of the measurement.
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod embedded {
+    #[derive(rust_embed::Embed)]
+    #[folder = "dist/"]
+    #[exclude = ".gitkeep"]
+    pub struct Files;
+}
 
 /// Page every address of the interface starts with.
 const PAGE: &str = "index.html";

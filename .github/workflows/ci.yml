@@ -110,10 +110,10 @@ jobs:
       - name: Check that the image runs
         run: |
           docker compose up --no-build --detach
-          for address in http://localhost:8090/healthz http://localhost:8094/; do
+          for address in http://localhost:8090/healthz/liveness http://localhost:8094/; do
             curl --silent --fail --retry 30 --retry-all-errors --retry-delay 1 --output /dev/null "$address"
           done
-          curl --silent --fail http://localhost:8090/healthz | tee /dev/stderr | jq --exit-status '.redis and .database'
+          curl --silent --fail http://localhost:8090/healthz/readiness | tee /dev/stderr | jq --exit-status '.redis and .database and .storage'
           curl --silent --fail http://localhost:8090/ | grep --quiet 'id="root"'
           docker compose down --volumes
       - run: docker compose logs

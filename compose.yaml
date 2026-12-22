@@ -7,7 +7,8 @@ x-server: &server
   build: .
   image: reoxide-server
   environment:
-    DATABASE_URL: postgres://reoxide:reoxide@postgres/reoxide
+    DATABASE_URL: postgres://reoxide@postgres/reoxide
+    DATABASE_PASSWORD: reoxide
     REDIS_URL: redis://redis
     SECRET: only-for-trying-it-on-this-computer
     DELIVERY_URL: http://localhost:${REOXIDE_PORT:-8090}

@@ -3,7 +3,7 @@ use std::net::SocketAddr;
 use clap::{Parser, Subcommand};
 use reoxide_migration::{Migrator, MigratorTrait};
 use reoxide_server::admin::accounts;
-use reoxide_server::options::{DEFAULT_LISTEN, Options};
+use reoxide_server::options::{DEFAULT_LISTEN, DatabaseOptions, Options};
 use reoxide_server::{http, sample};
 use sea_orm::{Database, TransactionTrait};
 use tokio::signal::unix::{SignalKind, signal};
@@ -31,13 +31,13 @@ enum Command {
     Sample(Box<Options>),
     /// Bring the database schema up to date.
     Migrate {
-        #[arg(long, env = "DATABASE_URL", hide_env_values = true)]
-        database_url: String,
+        #[command(flatten)]
+        database: DatabaseOptions,
     },
     /// Create an administrator. Takes the password from ADMIN_PASSWORD, or asks for it.
     CreateAdmin {
-        #[arg(long, env = "DATABASE_URL", hide_env_values = true)]
-        database_url: String,
+        #[command(flatten)]
+        database: DatabaseOptions,
         #[arg(long)]
         username: String,
         #[arg(long)]
@@ -46,8 +46,8 @@ enum Command {
     /// Forget somebody's passkeys, authenticator app and recovery codes. They set up new ones at the
     /// next login.
     ResetSecondFactor {
-        #[arg(long, env = "DATABASE_URL", hide_env_values = true)]
-        database_url: String,
+        #[command(flatten)]
+        database: DatabaseOptions,
         #[arg(long)]
         username: String,
     },
@@ -77,12 +77,12 @@ async fn main() -> anyhow::Result<()> {
             sample::serve(*options, stop).await
         }
         Command::Healthcheck { listen } => http::check_health(listen).await,
-        Command::Migrate { database_url } => {
-            let db = Database::connect(database_url).await?;
+        Command::Migrate { database } => {
+            let db = Database::connect(database.address()?).await?;
             Ok(Migrator::up(&db, None).await?)
         }
-        Command::CreateAdmin { database_url, username, email } => {
-            let db = Database::connect(database_url).await?;
+        Command::CreateAdmin { database, username, email } => {
+            let db = Database::connect(database.address()?).await?;
             let chosen = std::env::var("ADMIN_PASSWORD").ok().filter(|value| !value.is_empty());
             let password = match chosen {
                 Some(password) => password,
@@ -93,8 +93,8 @@ async fn main() -> anyhow::Result<()> {
             transaction.commit().await?;
             Ok(())
         }
-        Command::ResetSecondFactor { database_url, username } => {
-            let db = Database::connect(database_url).await?;
+        Command::ResetSecondFactor { database, username } => {
+            let db = Database::connect(database.address()?).await?;
             accounts::reset_second_factor_of(&db, &username).await
         }
     }

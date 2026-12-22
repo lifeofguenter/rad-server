@@ -278,7 +278,7 @@ fn a_long_run_keeps_its_lock_and_its_news_even_if_the_lock_is_lost() {
         // As some managed databases do, Postgres ends transactions that are idle for 3 seconds.
         let idle = "options=-c%20idle_in_transaction_session_timeout%3D3000";
         let url = format!("{}?{idle}", world.database_url);
-        let app = app(&world, |options| options.database_url = url).await;
+        let app = app(&world, |options| options.database.database_url = url).await;
         // The run waits for this before it sets the priorities.
         let pause = world.db.begin().await.unwrap();
         banner_zone::Entity::find().lock_exclusive().all(&pause).await.unwrap();
@@ -339,14 +339,14 @@ fn a_look_at_maxmind_lets_go_of_its_lock_once_it_is_done() {
 }
 
 #[test]
-fn health_answers_at_once_while_the_databases_do_not() {
+fn health_is_told_at_once_while_nothing_else_answers() {
     run(async |world| {
         let redis = Redis::default().with_tag("8-alpine").start().await.unwrap();
         let port = redis.get_host_port_ipv4(6379).await.unwrap();
         let app = app(&world, |options| options.redis_url = format!("redis://127.0.0.1:{port}"));
         let app = app.await;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}/healthz", listener.local_addr().unwrap());
+        let server = format!("http://{}", listener.local_addr().unwrap());
         let router = reoxide_server::http::router(app.clone());
         let service = router.into_make_service_with_connect_info::<SocketAddr>();
         tokio::spawn(axum::serve(listener, service).into_future());
@@ -358,10 +358,15 @@ fn health_answers_at_once_while_the_databases_do_not() {
         redis.stop().await.unwrap();
         for _ in 0..2 {
             let started = Instant::now();
-            let health = reqwest::get(&url).await.unwrap().json::<serde_json::Value>().await;
-            assert_eq!(health.unwrap(), json!({ "redis": false, "database": false }));
+            let ready = reqwest::get(format!("{server}/healthz/readiness")).await.unwrap();
+            assert_eq!(ready.status(), 503);
+            let ready = ready.json::<serde_json::Value>().await.unwrap();
+            assert_eq!(ready, json!({ "redis": false, "database": false, "storage": false }));
             assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
         }
+        // Nothing would come back if the server were restarted.
+        let alive = reqwest::get(format!("{server}/healthz/liveness")).await.unwrap();
+        assert_eq!((alive.status().as_u16(), alive.text().await.unwrap().as_str()), (200, "ok"));
         // Queries give up too, rather than after half a minute.
         let started = Instant::now();
         assert!(app.db.ping().await.is_err());
@@ -575,30 +580,38 @@ fn statistics_are_stored_once_per_interval() {
     });
 }
 
-/// May read anything, but neither run scripts nor change keys.
-async fn read_only_redis(world: &World) -> String {
+/// May read anything, but neither run scripts nor change keys. Its password comes by itself.
+async fn read_only_redis(world: &World) -> impl Fn(&mut Options) {
     let name = format!("reader-{}", uuid::Uuid::now_v7().simple());
     let mut redis = world.redis.clone();
     let rules = ["on", ">secret", "~*", "&*", "+@all", "-@scripting", "-@write"];
     let command = redis::cmd("ACL").arg("SETUSER").arg(&name).arg(&rules).to_owned();
     command.query_async::<()>(&mut redis).await.unwrap();
-    world.redis_url.replacen("redis://", &format!("redis://{name}:secret@"), 1)
+    let url = world.redis_url.replacen("redis://", &format!("redis://{name}@"), 1);
+    move |options: &mut Options| {
+        options.redis_url = url.clone();
+        options.redis_password = Some("secret".into());
+    }
 }
 
 #[test]
 fn a_server_that_may_not_write_to_redis_keeps_running_and_says_so() {
     run(async |world| {
         world.postpone_maintenance().await;
+        let bucket = world.bucket().await;
         let reader = read_only_redis(&world).await;
         let server = world.serve_with(|options| {
-            options.redis_url = reader.clone();
+            reader(options);
+            options.storage = bucket.options();
             options.roles = vec![Role::Delivery, Role::Maintenance];
             options.store_interval = 1;
         });
         let server = server.await;
-        let health = server.get(&browser(), "/healthz").await.json::<serde_json::Value>().await;
-        assert_eq!(health.unwrap(), json!({ "redis": true, "database": true }));
-        let app = app(&world, |options| options.redis_url = reader.clone()).await;
+        let ready = server.get(&browser(), "/healthz/readiness").await;
+        assert_eq!(ready.status(), 200);
+        let ready = ready.json::<serde_json::Value>().await.unwrap();
+        assert_eq!(ready, json!({ "redis": true, "database": true, "storage": true }));
+        let app = app(&world, reader).await;
         app.publish_change().await;
         app.request_priorities().await;
         for message in [

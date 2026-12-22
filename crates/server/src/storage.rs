@@ -19,6 +19,9 @@ const FOREVER: &str = "public, max-age=31536000, immutable";
 /// database. Other requests have half a minute, the default.
 const LONGEST_TRANSFER: &str = "10 minutes";
 
+/// The readiness check asks for this. The server names every file it stores with a UUID.
+const NEVER_THERE: &str = "healthz";
+
 /// Regions, roles and everything else come from the usual `AWS_*` variables.
 #[derive(Debug, Clone, Args)]
 pub struct StorageOptions {
@@ -90,6 +93,13 @@ impl Storage {
 
     pub async fn get(&self, path: &str) -> anyhow::Result<Vec<u8>> {
         Ok(self.transfers.get(&Path::parse(path)?).await?.bytes().await?.into())
+    }
+
+    /// Whether the bucket answers and lets the server in. Asks for a file that is never there,
+    /// which costs least.
+    pub async fn answers(&self) -> bool {
+        let answer = self.requests.head(&Path::from(NEVER_THERE)).await;
+        matches!(answer, Ok(_) | Err(object_store::Error::NotFound { .. }))
     }
 
     /// Does everything once that this server needs to be allowed to do.
