@@ -151,7 +151,7 @@ pub async fn create(app: &App) -> anyhow::Result<i64> {
 }
 
 pub fn router(app: Arc<App>, website: i64) -> Router {
-    let health = Router::new().route(http::HEALTH, get(http::health)).with_state(app.clone());
+    let health = http::health().with_state(app.clone());
     Router::new().route("/", get(page)).with_state((app, website)).merge(health)
 }
 

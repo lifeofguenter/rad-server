@@ -6,7 +6,9 @@ Every setting is a variable, or an option of `reoxide-server serve` (see `--help
 | Variable | |
 |---|---|
 | `DATABASE_URL` | Postgres. Required. |
+| `DATABASE_PASSWORD` | Takes the place of the password in `DATABASE_URL`. |
 | `REDIS_URL` | Redis. Required. Counts are in Redis for up to a minute, so turn persistence on. |
+| `REDIS_PASSWORD` | Takes the place of the password in `REDIS_URL`. |
 | `SECRET` | Signs delivery URLs and encrypts the keys of authenticator apps and of MaxMind. Required, at least 32 characters, the same on all servers. |
 | `DELIVERY_URL` | Public address of the ad server, as used in tags. Required. |
 | `FILES_URL` | Public address of the bucket, usually a CDN. Required, and never the host of the admin. |
@@ -17,12 +19,16 @@ Every setting is a variable, or an option of `reoxide-server serve` (see `--help
 | `ADMIN_URL` | Public address of the admin, if it has a host name of its own. No ads are served there. |
 | `LISTEN` | `0.0.0.0:8080` by default. |
 | `TRUSTED_PROXIES` | Networks whose `X-Forwarded-For` header is believed, separated by commas. |
-| `GEOIP_DATABASES` | Your own MaxMind databases (`.mmdb`), separated by commas. Replaced files are picked up. See [Places](#places). |
-| `SMTP_URL` | For example `smtps://user:password@mail.example.com`. Without it no email is sent. |
+| `GEOIP_DATABASES` | Your own MaxMind databases (`.mmdb`), separated by commas. Replaced files are picked up within 5 minutes. See [Places](#places). |
+| `SMTP_URL` | For example `smtps://user@mail.example.com`. Without it no email is sent. |
+| `SMTP_PASSWORD` | Takes the place of the password in `SMTP_URL`. |
 | `SMTP_FROM` | Sender of all emails, such as `Ad Operations <ads@example.com>`. It replaces the sender under Settings, Email. Replies to emails in the name of a manager still reach the manager. |
 | `MAXMIND_ACCOUNT_ID`, `MAXMIND_LICENSE_KEY` | An account at MaxMind, both or neither. It replaces the one under Settings, Geotargeting. See [Places](#places). |
 | `STORE_INTERVAL` | Seconds until counts move from Redis to Postgres and show up in statistics. 60 by default. |
 | `ROLES` | `delivery,admin,maintenance` by default. Split them to run several servers. |
+
+Pass passwords in their own variables rather than in a URL. A secret store or CI hides a secret by
+its value, and a URL built around it is no longer recognized as one.
 
 Before the first start, and after each update, run `reoxide-server migrate`.
 
@@ -80,7 +86,8 @@ The server downloads GeoLite2 City at once and looks for a newer one every day. 
 `download.maxmind.com` and to where that leads. The database is in the bucket, encrypted, for all servers.
 
 Databases with organisations or connection types are not free. Put their files into `GEOIP_DATABASES`.
-[geoipupdate](https://github.com/maxmind/geoipupdate) keeps them up to date.
+[geoipupdate](https://github.com/maxmind/geoipupdate) keeps them up to date. In a container, mount the
+folder they are in, not the files: a file mounted by itself stays the old one when it is replaced.
 
 ## Proxy
 
@@ -98,10 +105,15 @@ Allow at least 10 seconds before the server is killed (`terminationGracePeriodSe
 `stop_grace_period`). If Redis stored a batch but its answer did not arrive in time, that batch is
 counted twice.
 
-`/healthz` answers `{"redis": true, "database": true}`, with `false` for a database that does not
-answer. Its status is 200 either way, as ads are served without them. The image checks itself with
-`reoxide-server healthcheck`, which fails unless the server on `LISTEN` answers.
+## Health
 
-`/healthz` waits at most a second for each database, and a request waits at most 5 seconds for a
+- `/healthz/liveness` answers `ok` as long as the server runs. The image checks itself with
+  `reoxide-server healthcheck`, which calls it on `LISTEN`. Use it for a liveness probe.
+- `/healthz/readiness` answers `{"redis": true, "database": true, "storage": true}`, with status 200,
+  or 503 with `false` for whatever does not answer. Use it for monitoring. Ads are still served from
+  memory while Postgres and Redis are away, so a load balancer that takes servers out on it stops
+  ads that could have been served.
+
+`/healthz/readiness` waits at most a second for each, and a request waits at most 5 seconds for a
 connection to Postgres. With reverse lookups on, a request from a new address waits at most 5
 seconds for its host name.

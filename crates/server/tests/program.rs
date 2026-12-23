@@ -15,14 +15,15 @@ use reoxide_server::admin::passwords;
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter,
 };
-use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
 
 /// What the environment of whoever runs the tests may set for the program.
-const SETTINGS: [&str; 22] = [
+const SETTINGS: [&str; 25] = [
     "DATABASE_URL",
+    "DATABASE_PASSWORD",
     "REDIS_URL",
+    "REDIS_PASSWORD",
     "LISTEN",
     "SECRET",
     "DELIVERY_URL",
@@ -38,6 +39,7 @@ const SETTINGS: [&str; 22] = [
     "MAXMIND_LICENSE_KEY",
     "MAXMIND_URL",
     "SMTP_URL",
+    "SMTP_PASSWORD",
     "SMTP_FROM",
     "STORE_INTERVAL",
     "ROLES",
@@ -207,7 +209,9 @@ fn migrate_brings_the_database_up_to_date() {
         assert_eq!(pending.len(), 1);
         let folder = tempfile::tempdir().unwrap();
         let mut migrate = program(folder.path());
-        migrate.arg("migrate").env("DATABASE_URL", &world.database_url);
+        // The password by itself, as a secret is best given.
+        let address = world.database_url.replacen(":postgres@", "@", 1);
+        migrate.arg("migrate").env("DATABASE_URL", address).env("DATABASE_PASSWORD", "postgres");
         let (code, _, error) = finish(&mut migrate).await;
         assert_eq!(code, Some(0), "{error}");
         let pending = Migrator::get_pending_migrations(&world.db).await.unwrap();
@@ -291,7 +295,7 @@ async fn the_health_check_fails_when_the_server_does_not_answer_well() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap().to_string();
     let failing = axum::Router::new().route(
-        "/healthz",
+        "/healthz/liveness",
         axum::routing::get(async || axum::http::StatusCode::SERVICE_UNAVAILABLE),
     );
     tokio::spawn(axum::serve(listener, failing).into_future());
@@ -312,11 +316,8 @@ fn the_server_starts_and_stops_cleanly() {
         serve.args(["--s3-bucket", "none", "--secret", SECRET]);
         let running = Running::start(&mut serve);
         let address = running.address("ready").await;
-        let health = reqwest::get(format!("http://{address}/healthz")).await.unwrap();
-        assert_eq!(
-            health.json::<Value>().await.unwrap(),
-            json!({ "redis": true, "database": true })
-        );
+        let alive = reqwest::get(format!("http://{address}/healthz/liveness")).await.unwrap();
+        assert_eq!(alive.text().await.unwrap(), "ok");
         let (code, _, error) =
             finish(program(folder.path()).args(["healthcheck", "--listen", &address])).await;
         assert_eq!(code, Some(0), "{error}");

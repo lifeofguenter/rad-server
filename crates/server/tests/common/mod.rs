@@ -521,7 +521,7 @@ impl World {
         let task = tokio::spawn(reoxide_server::http::serve_on(listener, options, stop.clone()));
         let (apps, db) = (self.apps.clone(), self.db.clone());
         let server = Server { url, log_from, apps, db, stop, task };
-        while reqwest::get(format!("{}/healthz", server.url)).await.is_err() {
+        while reqwest::get(format!("{}/healthz/liveness", server.url)).await.is_err() {
             assert!(!server.task.is_finished(), "the server did not start");
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }

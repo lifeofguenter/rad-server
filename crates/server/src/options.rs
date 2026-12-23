@@ -3,7 +3,7 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
-use anyhow::ensure;
+use anyhow::{Context, anyhow, ensure};
 use axum::http::HeaderMap;
 use axum::http::header::HOST;
 use clap::{Args, ValueEnum, value_parser};
@@ -17,11 +17,15 @@ pub const DEFAULT_LISTEN: &str = "0.0.0.0:8080";
 
 #[derive(Debug, Clone, Args)]
 pub struct Options {
-    #[arg(long, env = "DATABASE_URL", hide_env_values = true)]
-    pub database_url: String,
+    #[command(flatten)]
+    pub database: DatabaseOptions,
 
     #[arg(long, env = "REDIS_URL", hide_env_values = true)]
     pub redis_url: String,
+
+    /// Takes the place of the password in REDIS_URL.
+    #[arg(long, env = "REDIS_PASSWORD", hide_env_values = true)]
+    pub redis_password: Option<String>,
 
     #[arg(long, env = "LISTEN", default_value = DEFAULT_LISTEN)]
     pub listen: SocketAddr,
@@ -69,6 +73,10 @@ pub struct Options {
     #[arg(long, env = "SMTP_URL", hide_env_values = true)]
     pub smtp_url: Option<String>,
 
+    /// Takes the place of the password in SMTP_URL.
+    #[arg(long, env = "SMTP_PASSWORD", hide_env_values = true, requires = "smtp_url")]
+    pub smtp_password: Option<String>,
+
     /// Sender of all emails, such as `Ad Operations <ads@example.com>`. The admin cannot change it
     /// then.
     #[arg(long, env = "SMTP_FROM", value_parser = mailbox)]
@@ -85,6 +93,24 @@ pub struct Options {
         default_value = "delivery,admin,maintenance"
     )]
     pub roles: Vec<Role>,
+}
+
+/// Where Postgres is. Every command that uses it takes these.
+#[derive(Debug, Clone, Args)]
+pub struct DatabaseOptions {
+    #[arg(long, env = "DATABASE_URL", hide_env_values = true)]
+    pub database_url: String,
+
+    /// Takes the place of the password in DATABASE_URL.
+    #[arg(long, env = "DATABASE_PASSWORD", hide_env_values = true)]
+    pub database_password: Option<String>,
+}
+
+impl DatabaseOptions {
+    /// The URL to connect with.
+    pub fn address(&self) -> anyhow::Result<String> {
+        with_password(&self.database_url, self.database_password.as_deref(), "DATABASE_PASSWORD")
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -165,6 +191,20 @@ impl Options {
         self.delivery_url.starts_with("https:")
     }
 
+    /// The URL to connect to Redis with.
+    pub fn redis_address(&self) -> anyhow::Result<String> {
+        with_password(&self.redis_url, self.redis_password.as_deref(), "REDIS_PASSWORD")
+    }
+
+    /// The URL to send emails with, if there is one.
+    pub fn smtp_address(&self) -> anyhow::Result<Option<String>> {
+        let password = self.smtp_password.as_deref();
+        self.smtp_url
+            .as_deref()
+            .map(|url| with_password(url, password, "SMTP_PASSWORD"))
+            .transpose()
+    }
+
     /// The account at MaxMind that the server was started with: its ID and license key.
     pub fn maxmind_account(&self) -> Option<(&str, &str)> {
         self.maxmind_account_id.as_deref().zip(self.maxmind_license_key.as_deref())
@@ -174,6 +214,16 @@ impl Options {
 /// The host a request was sent to.
 pub fn requested_host(headers: &HeaderMap) -> &str {
     headers.get(HOST).and_then(|host| host.to_str().ok()).unwrap_or_default()
+}
+
+/// A password that was given by itself takes the place of the one in the URL. It can then be kept as
+/// a secret, which a URL built around it is not: CI, for one, hides a secret in its logs, but not
+/// the secret encoded for a URL. Errors leave the URL out, as it may hold a password too.
+fn with_password(url: &str, password: Option<&str>, name: &str) -> anyhow::Result<String> {
+    let Some(password) = password else { return Ok(url.to_owned()) };
+    let mut url = url::Url::parse(url).with_context(|| format!("{name} needs a URL to go into"))?;
+    url.set_password(Some(password)).map_err(|()| anyhow!("{name} needs a URL with a host"))?;
+    Ok(url.into())
 }
 
 fn host(url: &str) -> Option<String> {
@@ -255,6 +305,42 @@ mod tests {
             None
         );
         assert!(parse(&["--smtp-from", "Ad Operations"]).unwrap_err().contains("such as"));
+    }
+
+    #[test]
+    fn passwords_may_come_by_themselves() {
+        let options = parse(&[]).unwrap();
+        assert_eq!(options.database.address().unwrap(), "x", "used as it is");
+        assert_eq!(options.redis_address().unwrap(), "x");
+        assert_eq!(options.smtp_address().unwrap(), None);
+        let with_urls = |mut options: Options| {
+            options.database.database_url = "postgres://ads:old@db.example:5432/ads".into();
+            options.redis_url = "redis://cache.example:6380/32".into();
+            options
+        };
+        let smtp = ["--smtp-url", "smtps://user@mail.example"];
+        let options = with_urls(parse(&smtp).unwrap());
+        assert_eq!(options.smtp_address().unwrap().unwrap(), "smtps://user@mail.example");
+        let passwords = ["--database-password", "p@ss/word", "--redis-password", "secret"];
+        let options = parse(&[&smtp[..], &passwords, &["--smtp-password", "#s"]].concat());
+        let options = with_urls(options.unwrap());
+        let database = options.database.address().unwrap();
+        assert_eq!(database, "postgres://ads:p%40ss%2Fword@db.example:5432/ads", "in place of old");
+        assert_eq!(options.redis_address().unwrap(), "redis://:secret@cache.example:6380/32");
+        assert_eq!(options.smtp_address().unwrap().unwrap(), "smtps://user:%23s@mail.example");
+    }
+
+    #[test]
+    fn a_password_needs_a_url_with_a_host() {
+        let error = |url: &str| with_password(url, Some("secret"), "PASSWORD").unwrap_err();
+        let error = |url: &str| format!("{:#}", error(url));
+        assert_eq!(error("x"), "PASSWORD needs a URL to go into: relative URL without a base");
+        assert_eq!(
+            error("postgres:///ads?host=/run/postgresql"),
+            "PASSWORD needs a URL with a host"
+        );
+        let alone = parse(&["--smtp-password", "secret"]).unwrap_err();
+        assert!(alone.contains("--smtp-url"), "{alone}");
     }
 
     #[test]

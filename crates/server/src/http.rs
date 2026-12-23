@@ -26,9 +26,12 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long the end of the server waits for open requests, such as an upload. What follows must
 /// still fit into the time that is left before the server is killed, often 10 or 30 seconds.
 const SHUTDOWN_PATIENCE: Duration = Duration::from_secs(5);
-/// Tells whether the server answers, and whether its databases do.
-pub const HEALTH: &str = "/healthz";
-/// How long `/healthz` waits for each database. Ads are served without them.
+/// Answers as long as the server does, and checks nothing else: a container that fails it is
+/// restarted, which does not bring a database back.
+pub const LIVENESS: &str = "/healthz/liveness";
+/// Tells whether Postgres, Redis and the bucket answer. For monitoring.
+pub const READINESS: &str = "/healthz/readiness";
+/// How long the readiness check waits for each of them. Ads are served without them.
 const HEALTH_PATIENCE: Duration = Duration::from_secs(1);
 /// How long the health check of a container waits for the server.
 const CHECK_PATIENCE: Duration = Duration::from_secs(5);
@@ -37,8 +40,7 @@ const ROBOTS: &str = "User-agent: *\nDisallow: /\n";
 
 pub fn router(app: Arc<App>) -> Router {
     let roles = &app.options.roles;
-    let mut router =
-        Router::new().route(HEALTH, get(health)).route("/robots.txt", get(async || ROBOTS));
+    let mut router = health().route("/robots.txt", get(async || ROBOTS));
     if roles.contains(&Role::Delivery) {
         let timeout =
             TimeoutLayer::with_status_code(StatusCode::SERVICE_UNAVAILABLE, REQUEST_TIMEOUT);
@@ -62,15 +64,26 @@ async fn not_for_admin_host(State(app): State<Arc<App>>, request: Request, next:
     next.run(request).await
 }
 
-/// Ads are served from memory, so a server stays healthy while a database is away. The answer
-/// still says so, without waiting long for a database that does not answer.
-pub(crate) async fn health(State(app): State<Arc<App>>) -> Json<Value> {
+/// The health checks, which every server of this program answers.
+pub(crate) fn health() -> Router<Arc<App>> {
+    Router::new().route(LIVENESS, get(async || "ok")).route(READINESS, get(readiness))
+}
+
+/// Ads are served from memory, so a server keeps running while a database is away. This still
+/// says so, without waiting long for one that does not answer.
+async fn readiness(State(app): State<Arc<App>>) -> (StatusCode, Json<Value>) {
     let mut redis = app.redis.clone();
-    let (redis, database) = tokio::join!(
+    let (redis, database, storage) = tokio::join!(
         answers(async move { redis.ping::<String>().await.is_ok() }),
         answers(async { app.db.ping().await.is_ok() }),
+        answers(app.storage.answers()),
     );
-    Json(json!({ "redis": redis, "database": database }))
+    let status = if [redis, database, storage].contains(&false) {
+        StatusCode::SERVICE_UNAVAILABLE
+    } else {
+        StatusCode::OK
+    };
+    (status, Json(json!({ "redis": redis, "database": database, "storage": storage })))
 }
 
 /// Whether a check succeeds in time.
@@ -82,7 +95,7 @@ async fn answers(check: impl Future<Output = bool>) -> bool {
 /// shell and no curl, so its health check runs this. Ads are served while the databases are away,
 /// so only the server has to answer.
 pub async fn check_health(listen: SocketAddr) -> anyhow::Result<()> {
-    let url = format!("http://{}{HEALTH}", on_this_computer(listen));
+    let url = format!("http://{}{LIVENESS}", on_this_computer(listen));
     let client = reqwest::Client::builder().timeout(CHECK_PATIENCE).build()?;
     client.get(url).send().await?.error_for_status()?;
     Ok(())
@@ -170,5 +183,6 @@ mod tests {
         assert_eq!(on_this_computer(address("0.0.0.0:8080")), address("127.0.0.1:8080"));
         assert_eq!(on_this_computer(address("[::]:8080")), address("[::1]:8080"));
         assert_eq!(on_this_computer(address("10.0.0.5:8080")), address("10.0.0.5:8080"));
+        assert_eq!(on_this_computer(address("[fd00::5]:8080")), address("[fd00::5]:8080"));
     }
 }

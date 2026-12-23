@@ -61,10 +61,10 @@ impl App {
     /// has to be awaited after closing the counter.
     pub async fn start(options: Options) -> anyhow::Result<(Arc<Self>, JoinHandle<()>)> {
         options.check()?;
-        let mut database = ConnectOptions::new(&options.database_url);
+        let mut database = ConnectOptions::new(options.database.address()?);
         database.sqlx_logging(false).max_connections(20).acquire_timeout(DATABASE_PATIENCE);
         let db = Database::connect(database).await?;
-        let redis = redis::Client::open(options.redis_url.as_str())?;
+        let redis = redis::Client::open(options.redis_address()?)?;
         let config = redis::aio::ConnectionManagerConfig::new()
             .set_connection_timeout(Some(Duration::from_secs(2)))
             .set_response_timeout(Some(Duration::from_secs(2)));
@@ -84,7 +84,7 @@ impl App {
             vault: Vault::new(options.secret.as_bytes()),
             passkeys: Passkeys::at(options.admin_address()),
             has_administrator: AtomicBool::new(false),
-            mailer: Mailer::new(options.smtp_url.as_deref(), options.admin_address())?
+            mailer: Mailer::new(options.smtp_address()?.as_deref(), options.admin_address())?
                 .with_sender(options.smtp_from.clone()),
             options,
             db,
