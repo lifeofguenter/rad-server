@@ -47,7 +47,7 @@ services:
       postgres: { condition: service_healthy }
 
   postgres:
-    image: postgres:18-alpine
+    image: postgres:19-alpine
     environment: { POSTGRES_USER: reoxide, POSTGRES_PASSWORD: reoxide }
     ports: ["127.0.0.1:${REOXIDE_POSTGRES_PORT:-8092}:5432"]
     volumes: ["postgres:/var/lib/postgresql"]
